@@ -1,10 +1,10 @@
 # Lucy
 
-Lucy is a personal voice assistant that runs entirely on the local machine. She listens, reasons with a local language model, speaks her answers, and builds a knowledge graph of what she learns about her user over time. The core is a single Python process with small, swappable interfaces for the language model, speech recognition, speech synthesis, embeddings, memory and tools.
+Lucy is a personal voice assistant that can run entirely on the local machine. She listens, reasons with a language model (local through Ollama, or optionally hosted on Anthropic's API), speaks her answers, and builds a knowledge graph of what she learns about her user over time. The core is a single Python process with small, swappable interfaces for the language model, speech recognition, speech synthesis, embeddings, memory and tools.
 
 ## Status
 
-Text chat works. `lucy chat` streams replies from a local model through Ollama, and every turn is written to an episode log in SQLite, together with a trace of the exact prompt and timings. Conversations persist: restarting Lucy continues the same conversation, rebuilt from the log.
+Text chat works. `lucy chat` streams replies from a local model through Ollama (or a hosted one, see Setup), and every turn is written to an episode log in SQLite, together with a trace of the exact prompt and timings. Conversations persist: restarting Lucy continues the same conversation, rebuilt from the log.
 
 The memory graph is active. After each turn, a background job extracts what the user said (facts, preferences, habits, decisions, goals and instructions to Lucy) into a knowledge graph in the same SQLite file, and reconciles it with what Lucy already knows: new statements are added, repeated ones reinforced, and contradicted ones closed with an end date. Every turn then gets the user's profile, the standing instructions and the statements relevant to the message (at most eight, and none when nothing is relevant enough, so a general-knowledge question is not handed personal facts), so Lucy remembers across sessions.
 
@@ -32,6 +32,8 @@ cp lucy.example.toml lucy.toml
 ```
 
 Edit `lucy.toml` to choose the models for each role. Ollama must be running, and every model named in the config must already be pulled (`ollama pull <model>`); Lucy does not download models. That includes the embedding model under `[embedder]` (`embeddinggemma-2` in the example): memory needs it. `lucy.toml` is not tracked by git.
+
+The `chat`, `extraction` and `summary` roles can instead use `claude-sonnet-5-5` through the `anthropic` adapter (the commented block under `[llm.roles]` in `lucy.example.toml`; ADR 0029). Lucy is then no longer fully local: each turn's conversation, the profile, the retrieved memories and tool results (calendar, reminders, email, MCP servers), and the text sent for memory extraction and summaries, go to Anthropic, and those roles do not answer without a network connection. The key is not kept in `lucy.toml`: set `ANTHROPIC_API_KEY` or sign in with `ant auth login` (`brew install anthropics/tap/ant`). Ollama is still needed for the embedder, speech synthesis and the optional `vision` role, which stays local so camera frames never leave the machine. `[residency]` is switched off for hosted roles. The evaluations and voice timings in these docs were measured with Gemma and have not been repeated with the hosted model.
 
 By default the conversation and the knowledge graph are stored in `data/lucy.db` (set `path` under `[memory]` to change it).
 

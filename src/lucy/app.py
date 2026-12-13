@@ -71,7 +71,7 @@ from types import MappingProxyType, TracebackType
 from typing import Any, Final, Self
 
 from lucy.adapters.embed_openai_compat import EmbedderError
-from lucy.adapters.llm_openai_compat import LLMError
+from lucy.adapters.llm_errors import LLMError
 from lucy.core import registry as _registry
 from lucy.core.bus import EventBus, Subscription
 from lucy.core.config import DEFAULT_MEMORY, McpServerSettings, Settings
@@ -143,6 +143,7 @@ logger = logging.getLogger(__name__)
 
 BUILTIN_ADAPTER_MODULES: Final = (
     "lucy.adapters.llm_openai_compat",
+    "lucy.adapters.llm_anthropic",  # the SDK client is made only when a role uses it
     "lucy.adapters.embed_openai_compat",
     "lucy.memory.sqlite_store",
     "lucy.adapters.stt_parakeet_mlx",  # imports MLX only when a model is loaded

@@ -47,6 +47,38 @@ summary    = { adapter = "ollama", model = "gemma4:12b-mlx", context_window = 32
 # model on the server: with [residency] on, it is unloaded with the chat model
 # once Lucy is idle after a look, and the chat model is re-warmed as usual.
 # vision     = { adapter = "ollama", model = "lfm3-vl", context_window = 8192, extra = { reasoning_effort = "none", max_tokens = 300 } }
+#
+# Alternative: hosted roles on Anthropic's API (ADR 0029). Replace the chat,
+# chat_deep, extraction and summary lines above with the three below; keep
+# `vision` on Ollama, so camera frames never leave this machine. The embedder,
+# speech recognition and speech synthesis stay local, so Ollama keeps running
+# (without the 8 GB chat model).
+# What leaves this machine: each turn's conversation, the profile, the memories
+# retrieved for it and every tool result (calendar, reminders, email, MCP
+# servers) go to Anthropic, and so does the text sent for memory extraction and
+# summaries. The private-data guard (ADR 0022) covers tools, not the model.
+# Without a network connection these roles do not answer.
+# Credentials are not kept in this file: the SDK reads ANTHROPIC_API_KEY or a
+# profile from `ant auth login` (`brew install anthropics/tap/ant`).
+# Options: `max_tokens` (default 1024), `effort` ("low", "medium", "high", ...;
+# unset is the API's default, "high"), `thinking` (unset: adaptive;
+# "between_tools": no thinking before a reply), `context_window` (default
+# 200000), `cache` (prompt caching, default true), `timeout` and `extra`.
+# There is no `temperature`, and `hidden_loop_repeats`, `reasoning_effort` and
+# `fallback = "chat_deep"` are workarounds for Gemma on Ollama that are not
+# needed. Thinking cannot be switched off on this model: `effort = "low"` is
+# the starting point for voice; add `thinking = "between_tools"` if the first
+# word still comes too late. [residency] is ignored for these roles, and
+# [context] history_tokens can be raised, since there is no re-warm to pay for.
+# Not yet measured with this model: the grounding, tool-choice and memory
+# evaluations and the voice timings; every figure above was measured with Gemma.
+# `max_tokens` is a ceiling, not a cost: thinking counts toward it, so it is set
+# well above the length of a reply to keep one from being cut off.
+# Price: $2 per million input tokens, $10 per million output tokens, $0.10 per
+# million cached input tokens read.
+# chat       = { adapter = "anthropic", model = "claude-sonnet-5-5", effort = "low", max_tokens = 4096 }
+# extraction = { adapter = "anthropic", model = "claude-sonnet-5-5", effort = "low", max_tokens = 8192 }
+# summary    = { adapter = "anthropic", model = "claude-sonnet-5-5", effort = "low", max_tokens = 4096 }
 
 [stt]
 # Speech recognition for `lucy voice` (only loaded by it). Parakeet runs in
@@ -467,7 +499,8 @@ layout = "stable_prefix"
 # message that a prompt carries, whatever `context_window` says; older messages
 # are dropped whole. Each token is processed again when the residency policy
 # re-warms the model (about 850 tokens/s): 130 messages of history were 4,857
-# real tokens, about 6 s. 1,200 keeps about 60 messages.
+# real tokens, about 6 s. 1,200 keeps about 60 messages. With hosted chat
+# (anthropic adapter) there is no re-warm, so this can be raised.
 history_tokens = 1200
 
 [residency]
@@ -483,7 +516,8 @@ history_tokens = 1200
 # needs the "stable_prefix" layout above to pre-fill anything; with "system"
 # the model is only reloaded. Unloading frees the model for every client of
 # the server, so another program using the same model at that moment would
-# have to wait for it to load again.
+# have to wait for it to load again. With hosted roles (anthropic adapter,
+# ADR 0029) it switches itself off.
 enabled            = true
 # Nothing running or due (no turn, speech, model request or background job)
 # for this many seconds. In voice this is all: the unload and re-warm happen
