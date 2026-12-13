@@ -172,6 +172,7 @@ def test_guidance_names_only_enabled_tools() -> None:
             "look",
             "enroll_face",
             "replace_face",
+            "set_speaker",
         ],
         confirming=True,
     )
@@ -197,11 +198,13 @@ def test_guidance_names_only_enabled_tools() -> None:
             "look",
             "enroll_face",
             "replace_face",
+            "set_speaker",
         ],
         confirming=True,
     )
     assert both == every
     assert "the look tool" not in system_prompt(["wikipedia", "time", "weather"])
+    assert "set_speaker" not in system_prompt(["wikipedia", "time", "weather"])
     without_enrolment = system_prompt(["wikipedia", "time", "weather"])
     assert "enroll_voice" not in without_enrolment and "replace_voice" not in without_enrolment
     enrol_only = system_prompt(["enroll_voice"])

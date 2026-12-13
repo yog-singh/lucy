@@ -64,6 +64,10 @@ class AudioDeviceError(RuntimeError):
     """A sound device is missing, refused or failed. The message says what to do."""
 
 
+class _SpeakerUnavailable(AudioDeviceError):
+    """The wanted speaker is missing or cannot be opened (not the microphone)."""
+
+
 @dataclass(frozen=True, slots=True)
 class Frame:
     """One capture frame: `FRAME_SAMPLES` samples in the core input format.
@@ -631,6 +635,21 @@ def system_default_devices() -> DefaultDevices | None:
 
 
 @dataclass(frozen=True, slots=True)
+class OutputChoice:
+    """The outcome of `SoundDeviceIO.set_output_device`.
+
+    `ok` says whether the asked-for speaker is now in use; `speaker` is the one in
+    use either way (empty if none could be opened); `available` are the output
+    device names after PortAudio was restarted; `problem` says what went wrong.
+    """
+
+    ok: bool
+    speaker: str
+    available: tuple[str, ...] = ()
+    problem: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Remap:
     """Output queue positions after a device switch: positions from `at` on were
     re-resampled from `old_rate` to `new_rate`."""
@@ -652,15 +671,27 @@ class SoundDeviceIO:
     when `start` is called, and stay open until `close` (output plays silence
     while idle, so playback starts without device start-up delay).
 
-    Following the system devices: a side whose device is not set (None) follows
-    the system default while running. `check_devices` (run every `poll_s`
-    seconds) reads the defaults from `default_devices`; once a change has held
-    for `settle_s` (Bluetooth headphones change output and input a moment
-    apart), both streams are closed, PortAudio is restarted so it sees the new
-    device list, and both are reopened at their native rates. The same reopen
-    runs when a stream fails on its own (stopped, or no callback for `stall_s`
-    seconds: a device unplugged before the poll noticed), retried with growing
-    pauses if no device can be opened. A side set explicitly keeps its device.
+    Recovering failed streams: `check_devices` (run every `poll_s` seconds) looks
+    only at the open streams' own state. When one fails on its own (stopped, or
+    no callback for `stall_s` seconds: a device unplugged), both streams are
+    closed, PortAudio is restarted so it sees the new device list, and both are
+    reopened at their native rates, the unset sides (None) on whatever is then
+    the system default; retried with growing pauses if no device can be opened.
+
+    Following the system devices (opt-in, `default_devices`): `check_devices`
+    also reads the system defaults from `default_devices`, and a side whose
+    device is not set follows them while running: once a change has held for
+    `settle_s` (Bluetooth headphones change output and input a moment apart),
+    the same reopen runs. A side set explicitly keeps its device. Without
+    `default_devices` nothing is read from the system.
+
+    Choosing the speaker on request: `set_output_device` restarts PortAudio (so
+    devices connected since are seen), opens the named speaker and keeps the
+    microphone in use; `output_devices` lists the speakers. A speaker chosen so
+    is a preference, not a pin: when a reopen cannot open it (unplugged), it is
+    dropped and the constructed `output_device` (None: the system default) is
+    opened in the same attempt, with one notice line. A constructed
+    `output_device` that cannot be opened is retried as before.
 
     Audio queued but not yet played when the devices switch carries on on the
     new speaker, re-resampled if its rate differs; the few milliseconds already
@@ -673,8 +704,9 @@ class SoundDeviceIO:
     `on_notice`, if set, gets one line per change ("sound: now using ...");
     otherwise these lines are logged.
 
-    `default_devices` defaults to CoreAudio on macOS when `sd` is the real
-    module, and to nothing (no following) when a fake `sd` is passed.
+    `default_devices`: None or False (the default) follows nothing; True is
+    CoreAudio on macOS when `sd` is the real module (nothing when a fake `sd`
+    is passed); or a `DefaultDevices` to read.
 
     Threading: PortAudio calls the callbacks on its own threads. The input
     callback copies each block and hands it to the event loop with
@@ -699,7 +731,7 @@ class SoundDeviceIO:
         silent_input_warning_s: float = 3.0,
         clock: Callable[[], float] = time.monotonic,
         sd: Any = None,
-        default_devices: DefaultDevices | None | bool = True,
+        default_devices: DefaultDevices | None | bool = False,
         poll_s: float | None = 1.0,
         settle_s: float = 1.0,
         stall_s: float = 3.0,
@@ -730,6 +762,8 @@ class SoundDeviceIO:
         self._sd = sd
         self._want_input = input_device
         self._want_output = output_device
+        self._configured_output = output_device  # what a requested speaker falls back to
+        self._requested = False  # `_want_output` came from `set_output_device`
         self._clock = clock
         self._backlog = max(1, int(backlog_s / FRAME_SECONDS))
         self._silent_warning_s = silent_input_warning_s
@@ -780,7 +814,8 @@ class SoundDeviceIO:
                     raise AudioDeviceError(
                         f"no {kind} device matches {wanted!r}; see `lucy voice --list-devices`"
                     )
-                info = matches[0]
+                exact = [m for m in matches if str(m["name"]).lower() == wanted.lower()]
+                info = (exact or matches)[0]
         except AudioDeviceError:
             raise
         except Exception as exc:
@@ -815,14 +850,24 @@ class SoundDeviceIO:
         if self._poll_s is not None:
             self._watcher = asyncio.create_task(self._watch(), name="lucy-sound-devices")
 
-    def _open_streams(self) -> None:
+    def _open_streams(self, *, keep_input: bool = False) -> None:
         """Open and start both streams on the wanted devices (the current defaults
-        for those not set). Raises `AudioDeviceError`; nothing is left open then."""
+        for those not set). With `keep_input`, the microphone last opened is opened
+        again by name if it is still there. Raises `AudioDeviceError`; nothing is
+        left open then."""
         import soxr
 
         sd = self._sd
-        in_info = self._device(self._want_input, "input")
-        out_info = self._device(self._want_output, "output")
+        in_info: dict[str, Any] | None = None
+        if keep_input and self._want_input is None and self._in_name:
+            with contextlib.suppress(AudioDeviceError):
+                in_info = self._device(self._in_name, "input")
+        if in_info is None:
+            in_info = self._device(self._want_input, "input")
+        try:
+            out_info = self._device(self._want_output, "output")
+        except AudioDeviceError as exc:
+            raise _SpeakerUnavailable(str(exc)) from exc
         in_name, out_name = str(in_info["name"]), str(out_info["name"])
         in_rate = int(in_info["default_samplerate"])
         out_rate = int(out_info["default_samplerate"])
@@ -868,7 +913,7 @@ class SoundDeviceIO:
             self._output_stream.start()
         except Exception as exc:
             self._close_streams()
-            raise AudioDeviceError(f"cannot open the speaker {out_name!r}: {exc}") from exc
+            raise _SpeakerUnavailable(f"cannot open the speaker {out_name!r}: {exc}") from exc
         try:
             self._input_stream = sd.InputStream(
                 device=in_info.get("index"),
@@ -1050,15 +1095,30 @@ class SoundDeviceIO:
         self._retry_pause = min(30.0, max(1.0, 2 * self._retry_pause))
         self._retry_at = now + self._retry_pause
 
-    def _switch(self, reason: str) -> None:
-        """Close both streams, restart PortAudio and reopen on the current devices."""
+    def _switch(self, reason: str, *, restart: bool = True, keep_input: bool = False) -> bool:
+        """Close both streams, restart PortAudio (unless `restart` is False: it just
+        was) and reopen on the wanted devices. False if they could not be opened
+        (then retries are scheduled)."""
         before = self._announced
         defaults = self._read_defaults()
         self._candidate = None
         self._close_streams()
+        gone: str | None = None
         try:
-            self._restart_portaudio()
-            self._open_streams()
+            if restart:
+                self._restart_portaudio()
+            try:
+                self._open_streams(keep_input=keep_input)
+            except _SpeakerUnavailable:
+                if not self._requested:
+                    raise
+                # A speaker chosen on request is a preference, not a pin: drop it and
+                # open the one this object was built with, in the same attempt.
+                self._close_streams()
+                gone = str(self._want_output)
+                self._want_output, self._requested = self._configured_output, False
+                logger.info("the requested speaker %r cannot be opened; dropping it", gone)
+                self._open_streams(keep_input=keep_input)
         except Exception as exc:
             self._close_streams()
             self._schedule_retry(self._clock())
@@ -1068,14 +1128,31 @@ class SoundDeviceIO:
                 self._tell(f"sound: cannot open the sound devices ({exc}); retrying")
             else:
                 logger.debug("reopening the sound devices failed again: %s", exc)
-            return
+            return False
+        self._reopened(before, defaults, reason, gone=gone)
+        return True
+
+    def _reopened(
+        self,
+        before: tuple[str, str],
+        defaults: tuple[int, int] | None,
+        reason: str,
+        *,
+        gone: str | None = None,
+    ) -> None:
+        """Bookkeeping after the streams were reopened, and the notice saying so
+        (`gone`: the requested speaker that was dropped)."""
         self._seen = defaults
         self._announced = (self._in_name, self._out_name)
         self._retry_at = None
         recovered, self._failing = self._failing, False
-        if reason == "changed":
+        if reason in ("changed", "request"):
             self._retry_pause = 0.0
         in_name, out_name = self._in_name, self._out_name
+        if gone is not None:
+            self._tell(f"sound: {gone} is gone; now using {out_name}")
+            logger.info("sound devices: %s", self.describe())
+            return
         changed = [
             (name, role)
             for name, old, role in (
@@ -1091,6 +1168,90 @@ class SoundDeviceIO:
         elif recovered or reason == "failed":
             self._tell(f"sound: reopened {out_name} and {in_name}")
         logger.info("sound devices: %s", self.describe())
+
+    # --- Choosing the speaker on request --------------------------------------------
+
+    def _output_names(self) -> list[str]:
+        """The output device names PortAudio knows now, each once, in its order."""
+        names: list[str] = []
+        for device in self._sd.query_devices():
+            name = str(device["name"])
+            if device["max_output_channels"] > 0 and name not in names:
+                names.append(name)
+        return names
+
+    def output_devices(self) -> tuple[list[str], str]:
+        """(the output device names PortAudio knows, the speaker in use). The list is
+        as of PortAudio's last restart: devices connected since are missing until
+        `set_output_device` (or a recovery) restarts it."""
+        if self._sd is None:
+            return [], self._out_name
+        try:
+            return self._output_names(), self._out_name
+        except Exception:
+            logger.debug("listing the sound devices failed", exc_info=True)
+            return [], self._out_name
+
+    @staticmethod
+    def _match_output(wanted: str, names: Sequence[str]) -> tuple[str | None, str | None]:
+        """(the one name `wanted` picks out of `names`, or None and why not)."""
+        key = " ".join(wanted.split()).casefold()
+        exact = [n for n in names if n.casefold() == key]
+        if exact:
+            return exact[0], None
+        matches = [n for n in names if key in n.casefold()]
+        if len(matches) == 1:
+            return matches[0], None
+        if not matches:
+            return None, f"no speaker matches {wanted!r}"
+        return None, f"{wanted!r} matches several speakers: {', '.join(matches)}"
+
+    def set_output_device(self, wanted: str | None) -> OutputChoice:
+        """Play from now on through the speaker whose name contains `wanted` (case
+        ignored), or through the system default when `wanted` is None. Lasts while
+        this object runs; nothing is saved.
+
+        Both streams are closed and PortAudio restarted, so devices connected since
+        Lucy started are found; the speaker is looked up among the output devices
+        and the streams reopened, the microphone on the same device as before.
+        None keeps its meaning of the system default (it is not a way back to the
+        constructed `output_device`).
+        Queued audio carries on, as with any switch. If no speaker or several
+        match, or the speaker cannot be opened, the previous choice is reopened and
+        the result says why, with the speakers available.
+        """
+        if self._closed or self._loop is None or self._sd is None:
+            return OutputChoice(False, self._out_name, (), "the sound devices are not open")
+        before = self._announced
+        defaults = self._read_defaults()
+        previous, previous_requested = self._want_output, self._requested
+        self._candidate = None
+        self._close_streams()
+        names: list[str] = []
+        choice: str | None = None
+        problem: str | None = None
+        try:
+            self._restart_portaudio()
+            names = self._output_names()
+        except Exception as exc:
+            problem = f"cannot read the sound devices ({exc})"
+        if problem is None and wanted is not None:
+            choice, problem = self._match_output(wanted, names)
+        if problem is None:
+            self._want_output = choice
+            self._requested = choice != self._configured_output
+            try:
+                self._open_streams(keep_input=True)
+            except AudioDeviceError as exc:
+                self._close_streams()
+                self._want_output, self._requested = previous, previous_requested
+                problem = str(exc)
+            else:
+                self._reopened(before, defaults, "request")
+                return OutputChoice(True, self._out_name, tuple(names))
+        # Back to the previous choice (retried later like any failed reopen).
+        reopened = self._switch("request", restart=False, keep_input=True)
+        return OutputChoice(False, self._out_name if reopened else "", tuple(names), problem)
 
     async def _watch(self) -> None:
         assert self._poll_s is not None

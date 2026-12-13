@@ -325,6 +325,13 @@ class ReplaceFaceSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+class SetSpeakerSettings(BaseModel):
+    """The `set_speaker` tool (act tier): switch the speaker Lucy plays through, for
+    as long as she runs. Only in `lucy voice` and `lucy listen` on the sound devices."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
 _TOOLS_OPTIONS: Final = ("enabled", "confirm_timeout", "dynamic", "core", "keep_turns")
 """`[tools]` keys that are not tool names."""
 
@@ -375,6 +382,7 @@ class ToolsSettings(BaseModel):
     look: LookSettings = Field(default_factory=LookSettings)
     enroll_face: EnrollFaceSettings = Field(default_factory=EnrollFaceSettings)
     replace_face: ReplaceFaceSettings = Field(default_factory=ReplaceFaceSettings)
+    set_speaker: SetSpeakerSettings = Field(default_factory=SetSpeakerSettings)
 
     @classmethod
     def known_tools(cls) -> list[str]:
@@ -757,7 +765,12 @@ class VoiceSettings(BaseModel):
     """Microphone: a device number or (part of) a name from `lucy voice --list-devices`;
     None is the system default."""
     output_device: int | str | None = None
-    """Speaker, as for `input_device`."""
+    """Speaker, as for `input_device`. The `set_speaker` tool changes it while Lucy runs."""
+    follow_system_devices: bool = False
+    """Follow the system's default microphone and speaker while running (macOS: read
+    from CoreAudio once a second; a change reopens the devices). Off, nothing is
+    read from the system: Lucy keeps the devices she started on (the user can ask
+    her to switch the speaker), and still reopens them when one fails or is unplugged."""
 
 
 class DisplaySettings(BaseModel):

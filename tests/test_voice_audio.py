@@ -217,7 +217,7 @@ class FakeStream:
         return self.started and not self.stopped and not self.dead
 
     def start(self) -> None:
-        if self.kind in self.sd.fail_start:
+        if self.kind in self.sd.fail_start or self.options.get("device") in self.sd.fail_devices:
             raise FakePortAudioError(f"Error opening {self.kind} stream [PaErrorCode -9986]")
         self.started = True
 
@@ -256,12 +256,15 @@ class FakeSD:
         self.streams: dict[str, FakeStream] = {}
         self.restarts = 0  # PortAudio terminated and initialised again
         self.opened = 0
+        self.fail_devices: set[int] = set()  # device numbers whose streams fail to start
+        self.after_restart: list[dict[str, Any]] | None = None  # devices seen once restarted
 
     def _terminate(self) -> None:
         self.restarts += 1
 
     def _initialize(self) -> None:
-        pass
+        if self.after_restart is not None:
+            self.devices = [dict(d) for d in self.after_restart]
 
     def query_devices(self, device: Any = None, kind: str | None = None) -> Any:
         if kind is not None:
@@ -779,3 +782,215 @@ def test_defaults_are_not_followed_off_macos(monkeypatch) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     assert system_default_devices() is None
     assert SoundDeviceIO(sd=FakeSD())._defaults is None  # a fake `sd`: nothing to follow
+
+
+# --- Following off (the default) -----------------------------------------------------
+
+
+def test_following_is_off_by_default_and_reads_nothing(monkeypatch) -> None:
+    import lucy.voice.audio as audio
+
+    def no_reading() -> None:
+        raise AssertionError("the system defaults were read")
+
+    monkeypatch.setattr(audio, "system_default_devices", no_reading)
+    assert SoundDeviceIO()._defaults is None  # the real module, not started
+    assert SoundDeviceIO(default_devices=False)._defaults is None
+
+
+class CountingDefaults(FakeDefaults):
+    def __init__(self, sd: FakeSD) -> None:
+        super().__init__(sd)
+        self.reads = 0
+
+    def current(self) -> tuple[int, int] | None:
+        self.reads += 1
+        return super().current()
+
+
+async def test_without_following_a_changed_default_is_ignored_but_failures_recover() -> None:
+    clock = Clock()
+    notices: list[str] = []
+    io, sd = await started_io(clock=clock, on_notice=notices.append)
+    sd.default.device = [3, 3]  # the system default changes
+    for _ in range(3):
+        clock.t += 1.0
+        await render(sd.streams["output"], 64)
+        capture_block(sd.streams["input"], np.zeros(480, np.float32))
+        io.check_devices()
+    assert sd.restarts == 0 and sd.streams["output"].options["device"] == 2
+    sd.streams["output"].dead = True  # unplugged
+    io.check_devices()
+    assert sd.restarts == 1 and sd.streams["output"].active
+    # Recovery opens the unset sides on what is then the system default.
+    assert sd.streams["output"].options["device"] == 3
+    assert sd.streams["input"].options["device"] == 3
+    assert notices == ["sound: now using USB Headset"]
+    await io.close()
+
+
+async def test_following_reads_the_defaults_only_when_given_them() -> None:
+    sd = FakeSD()
+    defaults = CountingDefaults(sd)
+    io, _ = await started_io(sd=sd, default_devices=defaults)
+    reads = defaults.reads
+    io.check_devices()
+    assert defaults.reads == reads + 1
+    await io.close()
+
+
+# --- Choosing the speaker on request -------------------------------------------------
+
+OUTPUTS = ["Monitor", "Built-in Speakers", "USB Headset"]
+
+
+async def requesting_io(**options: Any) -> tuple[SoundDeviceIO, FakeSD, list[str]]:
+    notices: list[str] = []
+    io, sd = await started_io(on_notice=notices.append, **options)
+    return io, sd, notices
+
+
+async def test_set_output_device_switches_the_speaker_only() -> None:
+    io, sd, notices = await requesting_io()
+    old_in = sd.streams["input"]
+    choice = io.set_output_device("usb")
+    assert choice.ok and choice.speaker == "USB Headset" and choice.problem is None
+    assert list(choice.available) == OUTPUTS
+    assert sd.restarts == 1
+    assert sd.streams["output"].options["device"] == 3
+    assert sd.streams["output"].options["samplerate"] == 16000
+    assert old_in.closed and sd.streams["input"].active
+    assert sd.streams["input"].options["device"] == 1  # the same microphone
+    assert notices == ["sound: now using USB Headset (speaker)"]
+    assert io.output_devices() == (OUTPUTS, "USB Headset")
+    # The choice lasts: a failed stream reopens on it.
+    sd.streams["output"].dead = True
+    io.check_devices()
+    assert sd.streams["output"].options["device"] == 3
+    await io.close()
+
+
+async def test_set_output_device_without_a_match_keeps_the_speaker() -> None:
+    io, sd, notices = await requesting_io()
+    choice = io.set_output_device("AirPods")
+    assert not choice.ok
+    assert choice.problem == "no speaker matches 'AirPods'"
+    assert choice.speaker == "Built-in Speakers"
+    assert list(choice.available) == OUTPUTS
+    assert sd.streams["output"].active and sd.streams["output"].options["device"] == 2
+    assert sd.streams["input"].active and sd.streams["input"].options["device"] == 1
+    assert notices == []
+    choice = io.set_output_device("e")  # Speakers, Headset
+    assert not choice.ok and "several speakers" in (choice.problem or "")
+    assert "Built-in Speakers, USB Headset" in (choice.problem or "")
+    assert sd.streams["output"].options["device"] == 2
+    await io.close()
+
+
+async def test_set_output_device_that_fails_to_open_reopens_the_previous_one() -> None:
+    io, sd, _ = await requesting_io()
+    sd.fail_devices = {3}
+    choice = io.set_output_device("USB Headset")
+    assert not choice.ok and "cannot open the speaker 'USB Headset'" in (choice.problem or "")
+    assert choice.speaker == "Built-in Speakers"
+    assert sd.streams["output"].active and sd.streams["output"].options["device"] == 2
+    assert sd.streams["input"].active
+    await io.close()
+
+
+async def test_set_output_device_default_follows_the_system_default_at_that_moment() -> None:
+    io, sd, notices = await requesting_io()
+    assert io.set_output_device("usb").ok
+    sd.default.device = [1, 0]  # the system default output is now the monitor
+    choice = io.set_output_device(None)
+    assert choice.ok and choice.speaker == "Monitor"
+    assert sd.streams["output"].options["device"] == 0
+    assert notices[-1] == "sound: now using Monitor (speaker)"
+    await io.close()
+
+
+async def test_set_output_device_finds_a_device_connected_after_start() -> None:
+    io, sd, _ = await requesting_io()
+    airpods = _device("Yogesh's AirPods Pro", 1, 2, 24000.0)
+    sd.after_restart = [*DEVICES, airpods]
+    sd.default.device = [4, 4]  # macOS makes them the default microphone too
+    assert "Yogesh's AirPods Pro" not in io.output_devices()[0]  # PortAudio's stale list
+    choice = io.set_output_device("airpods")
+    assert choice.ok and choice.speaker == "Yogesh's AirPods Pro"
+    assert sd.streams["output"].options["device"] == 4
+    assert sd.streams["output"].options["samplerate"] == 24000
+    assert sd.streams["input"].options["device"] == 1  # the microphone is untouched
+    assert "microphone: Built-in Microphone" in io.describe()
+    await io.close()
+
+
+async def test_set_output_device_during_playback_carries_on() -> None:
+    io, sd, _ = await requesting_io()
+    task = asyncio.create_task(io.play(chunks_of(tone(0.5, rate=OUTPUT_SAMPLE_RATE))))
+    async with asyncio.timeout(TIMEOUT):
+        while io.played_samples < 0.1 * OUTPUT_SAMPLE_RATE:
+            await render(sd.streams["output"], 480)
+            await asyncio.sleep(0)
+    assert io.set_output_device("usb").ok
+    async with asyncio.timeout(TIMEOUT):
+        while not task.done():
+            await render(sd.streams["output"], 160)
+            await asyncio.sleep(0)
+    await task
+    assert io.played_samples == pytest.approx(0.5 * OUTPUT_SAMPLE_RATE, rel=0.03)
+    await io.close()
+
+
+async def test_set_output_device_before_start_does_nothing() -> None:
+    io = SoundDeviceIO(sd=FakeSD())
+    choice = io.set_output_device("usb")
+    assert not choice.ok and choice.problem == "the sound devices are not open"
+
+
+async def test_a_requested_speaker_that_disappears_falls_back_to_the_default() -> None:
+    io, sd, notices = await requesting_io()
+    airpods = _device("AirPods", 1, 2, 24000.0)
+    sd.after_restart = [*DEVICES, airpods]
+    assert io.set_output_device("airpods").ok
+    notices.clear()
+    sd.after_restart = list(DEVICES)  # the AirPods disconnect
+    sd.streams["output"].dead = True
+    io.check_devices()
+    assert sd.streams["output"].active and sd.streams["output"].options["device"] == 2
+    assert sd.streams["input"].active and sd.streams["input"].options["device"] == 1
+    assert notices == ["sound: AirPods is gone; now using Built-in Speakers"]
+    assert io._retry_at is None
+    # The request is dropped: a later failure reopens the default without a word about it.
+    sd.streams["output"].dead = True
+    io.check_devices()
+    assert sd.streams["output"].options["device"] == 2
+    assert notices[1:] == ["sound: reopened Built-in Speakers and Built-in Microphone"]
+    await io.close()
+
+
+async def test_a_requested_speaker_falls_back_to_the_configured_one() -> None:
+    io, sd, notices = await requesting_io(output_device="Monitor")
+    assert io.set_output_device("usb").ok
+    notices.clear()
+    sd.fail_devices = {3}  # the headset no longer opens
+    sd.streams["output"].dead = True
+    io.check_devices()
+    assert sd.streams["output"].active and sd.streams["output"].options["device"] == 0
+    assert notices == ["sound: USB Headset is gone; now using Monitor"]
+    await io.close()
+
+
+async def test_a_configured_speaker_that_disappears_is_still_retried() -> None:
+    io, sd, notices = await requesting_io(output_device="USB Headset")
+    sd.after_restart = DEVICES[:3]  # the headset is unplugged
+    sd.streams["output"].dead = True
+    io.check_devices()
+    assert sd.streams.get("output") is None or not sd.streams["output"].active
+    assert io._retry_at is not None  # kept and retried, not replaced
+    assert len(notices) == 1 and notices[0].startswith("sound: cannot open the sound devices")
+    sd.after_restart = list(DEVICES)  # plugged in again
+    io.check_devices()  # still within the pause
+    io._retry_at = 0.0
+    io.check_devices()
+    assert sd.streams["output"].active and sd.streams["output"].options["device"] == 3
+    await io.close()

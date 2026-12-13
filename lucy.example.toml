@@ -140,9 +140,15 @@ tail_ms             = 300
 # Speech probability (Silero VAD) from which a 32 ms frame counts as speech.
 vad_threshold       = 0.5
 # Devices: a number or part of a name from `lucy voice --list-devices`. Unset
-# means the system default microphone and speaker.
+# means the system default microphone and speaker when Lucy starts. To change
+# the speaker while she runs, ask her (the `set_speaker` tool under [tools]).
 # input_device  = "MacBook Pro Microphone"
 # output_device = "MacBook Pro Speakers"
+# Follow the system's default devices while running (macOS: read from
+# CoreAudio once a second, the devices reopened when the default changes).
+# Off, nothing is read from the system; a failed or unplugged device is still
+# reopened either way.
+follow_system_devices = false
 
 [wake]
 # Optional; these are the defaults. How `lucy listen` waits for the wake phrase
@@ -297,6 +303,12 @@ max_statements         = 8
 # never stored. It needs [vision] enabled below. To add:
 # enabled = [..., "look"]
 #
+# The `set_speaker` tool switches the speaker Lucy plays through when asked
+# ("switch to my AirPods", "use the laptop speakers", "back to the default
+# speaker"), until she stops; nothing is saved. It works in `lucy voice` and
+# `lucy listen` on the sound devices only. To add:
+# enabled = [..., "set_speaker"]
+#
 # Tools that change or delete things ask the user first, in Lucy's voice, and
 # run only if the very next thing the user says is a plain yes ("yes", "go
 # ahead"; not "ok"). `confirm_timeout` is how many seconds that answer may take
@@ -306,7 +318,7 @@ max_statements         = 8
 # Dynamic tool loading (ADR 0025): the core tools (default: wikipedia,
 # web_search, fetch_page, time, weather, whichever are enabled) and a
 # `more_tools` tool are offered on every turn; the other groups (calendar,
-# reminders, voice, each MCP server) only once a message mentions them or the
+# reminders, voice, vision, sound, each MCP server) only once a message mentions them or the
 # model asks for one, and for `keep_turns` user turns after their last use. This
 # keeps the prompt short for the re-warm (ADR 0017). false offers every tool on
 # every turn.

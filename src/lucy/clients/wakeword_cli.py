@@ -203,7 +203,11 @@ async def _with_microphone(
 
     def default_audio() -> AudioIO:
         voice = settings.voice
-        return SoundDeviceIO(input_device=voice.input_device, output_device=voice.output_device)
+        return SoundDeviceIO(
+            input_device=voice.input_device,
+            output_device=voice.output_device,
+            default_devices=voice.follow_system_devices,
+        )
 
     io = (make_audio or default_audio)()
     if isinstance(io, SoundDeviceIO):
