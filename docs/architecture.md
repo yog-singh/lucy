@@ -1,6 +1,6 @@
 # Lucy architecture
 
-Lucy is a personal assistant that runs entirely on the local machine: she listens, reasons, speaks, and builds a knowledge graph of what she learns over time.
+Lucy is a personal assistant that can run entirely on the local machine (the chat, extraction and summary roles can optionally use a hosted model instead, [ADR 0029](adr/0029-hosted-chat-model.md)): she listens, reasons, speaks, and builds a knowledge graph of what she learns over time.
 
 This document is the living overview. Each decision has a short record in [`adr/`](adr/) explaining why it was made. Progress is logged in [`journal.md`](journal.md).
 
@@ -134,6 +134,8 @@ summary    = { adapter = "ollama", model = "qwen3.5:2b-mlx", context_window = 32
 
 The orchestrator calls `gateway.for_role("chat")`; memory jobs call `gateway.for_role("extraction")`. The gateway also decides which models stay loaded together within the machine's 24 GB of RAM.
 
+A role can also use the `anthropic` adapter, which calls Anthropic's Messages API ([ADR 0029](adr/0029-hosted-chat-model.md)): `chat = { adapter = "anthropic", model = "claude-sonnet-5-5", effort = "low", max_tokens = 4096 }`, and likewise for `extraction` and `summary`. The conversation, profile, retrieved memories, tool results and memory-job text for those roles then leave the machine, and they need a network connection. The `vision` role, the embedder, STT and TTS stay local, and `[residency]` applies to Ollama roles only.
+
 ### Capability declarations ([ADR 0008](adr/0008-capability-declarations.md))
 
 Each adapter states what its model supports, and the core adapts instead of assuming.
@@ -174,7 +176,7 @@ The full design is in [`memory.md`](memory.md). In summary:
 | Layer | Choice |
 |---|---|
 | Language | Python 3.12, `uv`, asyncio |
-| LLM runtime | Ollama through its OpenAI-compatible API (`gemma4:12b-mlx` for chat, `qwen3.5:2b-mlx` for extraction and summary) |
+| LLM runtime | Ollama through its OpenAI-compatible API (`gemma4:12b-mlx` for chat, `qwen3.5:2b-mlx` for extraction and summary); optionally `claude-sonnet-5-5` on Anthropic's API for chat, extraction and summary ([ADR 0029](adr/0029-hosted-chat-model.md)) |
 | STT | Parakeet TDT 0.6B v2 via `parakeet-mlx` (see [`voice.md`](voice.md)) |
 | VAD / wake word | Silero VAD (ONNX), openWakeWord with a custom model |
 | TTS | `phonon` served by Ollama (Kokoro as fallback) |
@@ -198,7 +200,7 @@ src/lucy/
              graph_store.py  vector_index.py  fts.py  retrieval.py
              extraction.py  resolution.py  reconcile.py
              reflection.py  decay.py  profile.py  maintenance.py
-  adapters/  llm_openai_compat.py  embed_openai_compat.py
+  adapters/  llm_openai_compat.py  llm_anthropic.py  llm_errors.py  embed_openai_compat.py
                                              (stt_*.py, tts_*.py: later)
   prompts/   persona.md and one file per memory prompt
   evals/     runner, report and scenarios/*.toml for `lucy eval`

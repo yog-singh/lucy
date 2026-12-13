@@ -46,6 +46,7 @@ from typing import Any, Final
 
 import httpx
 
+from lucy.adapters.llm_errors import LLMError
 from lucy.core import registry
 from lucy.core.types import (
     FinishReason,
@@ -83,9 +84,8 @@ _FINISH_REASONS: Final[dict[str, FinishReason]] = {
 
 _SCHEMA_NAME: Final = re.compile(r"[^A-Za-z0-9_-]")
 
-
-class LLMError(RuntimeError):
-    """The model server could not be reached, refused the request or sent a broken stream."""
+__all__ = ["LLMError", "OllamaLLM", "OpenAICompatLLM"]
+"""`LLMError` is re-exported: it moved to `lucy.adapters.llm_errors`."""
 
 
 # --- Thinking filter ----------------------------------------------------------
