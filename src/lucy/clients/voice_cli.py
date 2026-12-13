@@ -340,7 +340,11 @@ async def run_voice(
                 wait_for_reply=args.wait_for_reply,
             )
         voice = settings.voice
-        return SoundDeviceIO(input_device=voice.input_device, output_device=voice.output_device)
+        return SoundDeviceIO(
+            input_device=voice.input_device,
+            output_device=voice.output_device,
+            default_devices=voice.follow_system_devices,
+        )
 
     try:
         io = (make_audio or default_audio)()
@@ -386,6 +390,7 @@ async def _converse(
     ui = TerminalUI(out, err, show_state=interactive, latin=app.settings.display.latin)
     if isinstance(io, SoundDeviceIO):
         io.on_notice = ui.notice  # "sound: now using ..." when the devices change
+        app.set_speaker_switch(io)  # the set_speaker tool switches its speaker
     tagger = build_tagger(app.settings, lambda m: print(f"lucy voice: {m}", file=err))
     session = VoiceSession(
         bus=app.bus,
@@ -566,7 +571,11 @@ async def run_listen(
                 wait_for_reply=args.wait_for_reply,
             )
         voice = settings.voice
-        return SoundDeviceIO(input_device=voice.input_device, output_device=voice.output_device)
+        return SoundDeviceIO(
+            input_device=voice.input_device,
+            output_device=voice.output_device,
+            default_devices=voice.follow_system_devices,
+        )
 
     try:
         io = (make_audio or default_audio)()
@@ -586,6 +595,8 @@ async def run_listen(
         await _stop_early(rouser, early)
         app = LucyApp(settings, registry=registry, speech=True)
         await app.start()
+        if isinstance(io, SoundDeviceIO):
+            app.set_speaker_switch(io)  # the set_speaker tool switches its speaker
         vad = (make_vad or SileroVAD)()
         load = getattr(vad, "load", None)
         if load is not None:

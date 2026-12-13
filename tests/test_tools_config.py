@@ -95,6 +95,15 @@ def test_catalogue_matches_the_settings_tables() -> None:
     assert sorted(CATALOGUE) == sorted(ToolsSettings.known_tools())
 
 
+def test_set_speaker_is_off_unless_enabled() -> None:
+    settings = Settings(llm=LLMSettings(roles={"chat": {"adapter": "fake"}}))
+    assert "set_speaker" in ToolsSettings.known_tools()
+    assert build_tools(settings) == []
+    tools = ToolsSettings(enabled=["set_speaker"])
+    (tool,) = build_tools(settings.model_copy(update={"tools": tools}))
+    assert tool.name == "set_speaker" and tool.risk == Risk.ACT
+
+
 def test_build_tools_order_follows_enabled() -> None:
     tools = ToolsSettings(enabled=["fetch_page", "wikipedia"])
     settings = Settings(llm=LLMSettings(roles={"chat": {"adapter": "fake"}}), tools=tools)

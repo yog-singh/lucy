@@ -219,6 +219,16 @@ def test_voice_section(tmp_path: Path) -> None:
     assert voice.vad_threshold == 0.6
     assert voice.min_speech_ms == 160 and voice.preroll_ms == 300
     assert voice.max_utterance_s == 30
+    assert voice.follow_system_devices is False  # off unless asked for
+
+
+def test_following_the_system_devices_is_opt_in(tmp_path: Path) -> None:
+    path = tmp_path / "lucy.toml"
+    path.write_text(
+        '[llm.roles]\nchat = { adapter = "a" }\n\n[voice]\nfollow_system_devices = true\n'
+    )
+    assert load_settings(path).voice.follow_system_devices is True
+    assert VoiceSettings().follow_system_devices is False
 
 
 def test_voice_defaults_without_a_section(tmp_path: Path) -> None:
@@ -235,6 +245,7 @@ def test_voice_defaults_without_a_section(tmp_path: Path) -> None:
         "tail_ms = -1",
         "max_utterance_s = 0",
         "min_speech_ms = 10",
+        'follow_system_devices = "maybe"',
         "unknown = 1",
     ],
 )

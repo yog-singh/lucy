@@ -205,6 +205,7 @@ src/lucy/
   prompts/   persona.md and one file per memory prompt
   evals/     runner, report and scenarios/*.toml for `lucy eval`
   tools/     catalogue, wikipedia.py, web_search.py, fetch_page.py,
+             speaker.py (set_speaker: switch the speaker on request),
              netguard.py (address checks), html_text.py
   server/    (later)
   clients/   cli.py  memory_cli.py

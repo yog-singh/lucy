@@ -134,6 +134,7 @@ from lucy.prompts import load_prompt
 from lucy.tools import DEFAULT_CORE, GROUPS, build_tools
 from lucy.tools.face_enrolment import VISION_TOOLS
 from lucy.tools.reminders import REMINDER_TOOLS, build_store, local_announcement
+from lucy.tools.speaker import SpeakerSwitch
 from lucy.tools.voice_enrolment import ENROL_TOOLS, ENROLMENT_TIMER, handle_enrolment
 from lucy.vision.faces import BOOK_NAME as FACE_BOOK
 from lucy.vision.faces import FACES, FaceBook
@@ -824,6 +825,14 @@ class LucyApp:
             await asyncio.gather(task, return_exceptions=True)
         if residency is not None:
             await residency.aclose()
+
+    def set_speaker_switch(self, switch: SpeakerSwitch | None) -> None:
+        """Give the `set_speaker` tool the sound devices to switch (`SoundDeviceIO`).
+        The voice client calls this after `start` when it plays through the real
+        devices; without it the tool refuses."""
+        for tool in self._tools:
+            if hasattr(tool, "speaker_switch"):  # the set_speaker tool
+                tool.speaker_switch = switch  # type: ignore[attr-defined]
 
     @property
     def stt(self) -> STT:

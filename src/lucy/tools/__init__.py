@@ -12,7 +12,10 @@ load EventKit only on their first call. The reminder tools (`reminders`,
 `set_reminder`, `set_timer`, `cancel_reminder`) keep reminders in the SQLite memory
 database; building them fails when memory is not the SQLite store on a file.
 The `look` tool takes one camera frame and has the vision model describe it (ADR
-0026); the app attaches its `VisionService` when `[vision]` is enabled.
+0026); the app attaches its `VisionService` when `[vision]` is enabled. The
+`set_speaker` tool switches the speaker Lucy plays through; the voice client hands
+the app its sound devices (`LucyApp.set_speaker_switch`), and without them (text
+chat, audio files) the tool refuses.
 
 Every name in the catalogue has an options table in `ToolsSettings`
 (`lucy.core.config`), which is where unknown names and missing options are
@@ -45,6 +48,7 @@ from lucy.tools.reminders import (
     SetTimerTool,
     build_store,
 )
+from lucy.tools.speaker import SetSpeakerTool
 from lucy.tools.voice_enrolment import EnrollVoiceTool, ReplaceVoiceTool
 from lucy.tools.weather import WeatherTool
 from lucy.tools.web_search import WebSearchTool
@@ -96,6 +100,7 @@ CATALOGUE: Final[dict[str, Factory]] = {
     "look": lambda s, _transport, _resolver, _clock: LookTool(s),
     "enroll_face": lambda s, _transport, _resolver, _clock: EnrollFaceTool(s),
     "replace_face": lambda s, _transport, _resolver, _clock: ReplaceFaceTool(s),
+    "set_speaker": lambda _s, _transport, _resolver, _clock: SetSpeakerTool(),
 }
 
 
@@ -208,6 +213,17 @@ GROUPS: Final[tuple[ToolGroup, ...]] = (
          "learn my face", "enrol my face", "enroll my face", "who is here",
          "who's here", "who is there", "who do you see", "recognise me", "recognize me",
          "chehra", "chehre", "kaun hai", "kaun hoon"),
+    ),
+    ToolGroup(
+        "sound",
+        "switching the speaker or headphones Lucy's voice plays through",
+        ("set_speaker",),
+        # Not "volume", "music" or "louder": the tool does neither.
+        ("speaker", "speakers", "headphone", "headphones", "headset", "earphones", "earbuds",
+         "airpods", "bluetooth", "audio output", "sound output", "output device",
+         "play through", "play it through", "switch to my", "switch the sound", "switch audio",
+         "switch the audio", "laptop speakers", "laptop speaker", "airpods pe", "speaker pe",
+         "headphones pe", "headphone pe"),
     ),
 )  # fmt: skip
 
