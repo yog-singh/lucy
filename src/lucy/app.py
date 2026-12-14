@@ -18,7 +18,10 @@ on the same database file but each on its own connection:
   `extraction` role); duplicate merging uses `summary`.
 
 With `background` (the default) it also requests extraction after every
-`TurnEnded`, schedules maintenance at startup and hourly, and runs the job
+`TurnEnded`, for `[learning] conversation_gap_minutes` later (ADR 0030: learning
+waits until the conversation has gone quiet; a newer turn pushes a pending
+request back), requests it at once at startup (for conversations an earlier run
+left closed), schedules maintenance at startup and hourly, and runs the job
 runner as a task. Otherwise (as for the `lucy memory` tools) the pieces are
 built but nothing runs on its own.
 
@@ -104,6 +107,7 @@ from lucy.memory.decay import DecayPolicy
 from lucy.memory.extraction import (
     DEFAULT_TRANSIENT_ERRORS,
     EXTRACT_JOB_KIND,
+    EXTRACT_SLACK,
     Extractor,
     extraction_handler,
     request_extraction,
@@ -948,8 +952,9 @@ class LucyApp:
         clock = self._clock
         # Extraction and reflection reconcile with the same model, policy and clock.
         reconciler = Reconciler(graph, gateway, role="extraction", clock=clock)
+        gap = timedelta(minutes=self.settings.learning.conversation_gap_minutes)
         extract = extraction_handler(
-            Extractor(graph, gateway, clock=clock, reconciler=reconciler),
+            Extractor(graph, gateway, clock=clock, reconciler=reconciler, conversation_gap=gap),
             jobs,
             max_turns=self.settings.learning.extract_max_turns,
             transient_errors=TRANSIENT_JOB_ERRORS,
@@ -998,11 +1003,14 @@ class LucyApp:
         ]
 
     async def _request_extractions(self, turn_ends: Subscription) -> None:
-        """After every turn, ask for extraction and wake the runner."""
+        """After every turn, ask for extraction once the conversation gap has passed
+        (pushing back a pending request), and wake the runner."""
         assert self._jobs is not None and self._runner is not None
+        gap = self.settings.learning.conversation_gap_minutes * 60
+        delay = gap + EXTRACT_SLACK if gap > 0 else 0.0
         async for _ in turn_ends:
             try:
-                await request_extraction(self._jobs)
+                await request_extraction(self._jobs, delay=delay)
             except Exception:
                 logger.exception("could not request memory extraction")
             self._runner.notify()

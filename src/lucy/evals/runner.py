@@ -109,7 +109,12 @@ def settings_for(settings: Settings, db: Path) -> Settings:
     """`settings` with the memory store on `db` (the configured store is never touched)
     and every tool off, so scenarios measure memory without network lookups."""
     memory = AdapterConfig(adapter="sqlite", options={"path": str(db)})
-    return settings.model_copy(update={"memory": memory, "tools": ToolsSettings()})
+    # Scenarios run jobs explicitly after their turns: each turn is learned from at
+    # once (no conversation gap), as before ADR 0030.
+    learning = settings.learning.model_copy(update={"conversation_gap_minutes": 0})
+    return settings.model_copy(
+        update={"memory": memory, "tools": ToolsSettings(), "learning": learning}
+    )
 
 
 def describe_statement(statement: Statement, now: datetime) -> str:

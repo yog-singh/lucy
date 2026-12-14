@@ -10,7 +10,13 @@ A mention ("Meera", a person) is resolved to an entity in three steps:
    question (prompt `entity_match`).
 
 Otherwise a new entity is created. Similarity alone below the upper threshold
-never matches. References to the user ("user", "I", "me", the user's name)
+never matches.
+
+A topic of an observation (ADR 0030) is resolved with `any_type=True`: a name or
+alias match counts whatever the entity's type (a "topic" Nvidia lands on the
+organisation Nvidia; type-compatible matches are still preferred), and no type
+penalty is applied on the similarity step. Statement entities are resolved as
+before. References to the user ("user", "I", "me", the user's name)
 resolve to the user entity.
 """
 
@@ -150,31 +156,38 @@ class EntityResolver:
         user = await self._graph.user_entity()
         return key in {fts.normalise(n) for n in user.names}
 
-    async def resolve(self, name: str, type: str, *, context: str = "") -> Resolution:
+    async def resolve(
+        self, name: str, type: str, *, context: str = "", any_type: bool = False
+    ) -> Resolution:
         """The entity `name` (of `type`) refers to; creates one if none matches.
 
         `context` (the sentence the mention came from) is shown to the model in
-        the ambiguous case. Raises `ValueError` if `name` is blank.
+        the ambiguous case. With `any_type` (topics of observations), the type
+        does not restrict a match (see the module docstring). Raises
+        `ValueError` if `name` is blank.
         """
         name, type = " ".join(name.split()), " ".join(type.split()) or "other"
         if not name:
             raise ValueError("cannot resolve a blank name")
-        cache_key = (fts.normalise(name), normalise_type(type))
+        cache_key = (fts.normalise(name), "*" if any_type else normalise_type(type))
         if cache_key in self._cache:
             return self._cache[cache_key]
-        result = await self._resolve(name, type, context)
+        result = await self._resolve(name, type, context, any_type)
         log.debug(
             "resolved %r (%s) to entity %d by %s", name, type, result.entity.id, result.method
         )
         self._cache[cache_key] = result
         return result
 
-    async def _resolve(self, name: str, type: str, context: str) -> Resolution:
+    async def _resolve(self, name: str, type: str, context: str, any_type: bool) -> Resolution:
         key = fts.normalise(name)
         if key in USER_REFERENCES:
             return Resolution(await self._graph.user_entity(), MatchMethod.USER)
 
-        exact = [e for e in await self._graph.find_entities(name) if types_compatible(type, e.type)]
+        found = await self._graph.find_entities(name)
+        exact = [e for e in found if types_compatible(type, e.type)]
+        if any_type:
+            exact += [e for e in found if e not in exact]
         if exact:
             if len(exact) > 1:
                 log.info("%r matches %d entities by name; using the oldest", name, len(exact))
@@ -188,7 +201,7 @@ class EntityResolver:
         scored = []
         for hit in await self._graph.similar_entities(name, k=SIMILAR_K):
             score = hit.score
-            if not types_compatible(type, hit.entity.type):
+            if not any_type and not types_compatible(type, hit.entity.type):
                 score -= policy.entity_type_mismatch_penalty
             scored.append((score, hit.entity))
         scored.sort(key=lambda pair: (-pair[0], pair[1].id))

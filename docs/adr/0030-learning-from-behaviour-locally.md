@@ -1,7 +1,7 @@
 # 0030: Learn from behaviour on the local model, and send the hosted chat model only what the conversation needs
 
 Date: 2026-12-14
-Status: Accepted (stage 1 of 6 built 2026-12-14; the gold set is not labelled and the log has not been replayed)
+Status: Accepted (stages 1 and 2 of 6 built 2026-12-14; the gold set is not labelled and the whole log has not been replayed)
 
 ## Context
 
@@ -59,6 +59,8 @@ This amends ADR 0011 (new kinds, a sensitivity tag), ADR 0012 (what is learned f
 - Observations are never retrieved into a chat prompt. They are only the evidence the next step counts.
 - A `request` (check my email, set a timer) is a pattern of use. It feeds the present habit reflection and never counts towards a focus or an interest.
 - **Code guard against transcribed requests:** a statement whose text is a question, or repeats the user's request word for word, is rejected whatever the model said.
+
+As built (2026-12-14): statements are still extracted with one call per turn, using the earlier conversation only as context, and run once the conversation is quiet. Observations come from a separate call per conversation (in chunks of at most 10 user turns). Showing statement extraction the later turns of the conversation was left out, to avoid the same fact being extracted twice.
 
 ### 3. Topics are entities
 

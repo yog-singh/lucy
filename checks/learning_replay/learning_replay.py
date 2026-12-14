@@ -10,8 +10,10 @@ usage (from the repo root):
 `data/checks/learning_replay/gold.toml`. `replay` copies the database to
 `data/checks/learning_replay/LABEL/`, clears the derived graph on the copy as
 `lucy memory rebuild` does, removes the turns labelled `test`, re-extracts every
-turn with the project's `Extractor` (the same wiring as the app's extraction job)
-and writes `LABEL/report.json`. The real database is never written.
+turn with the project's `Extractor` (the same wiring as the app's extraction job,
+including the conversation gap of the config and so the observation pass of ADR
+0030) and writes `LABEL/report.json`, with the observations counted by type and
+the topics with the most observations. The real database is never written.
 See checks/README.md, section `learning_replay`, and ADR 0030 section 9.
 """
 
@@ -26,7 +28,7 @@ import statistics
 import sys
 import time
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -231,6 +233,7 @@ async def extract_all(extractor, limit: int | None, clock: Clock, turn_clock: bo
     rows: list[dict] = []
     skipped: Counter[str] = Counter()
     failures = 0
+    passes = dict(conversations=0, calls=0, seconds=0.0, dropped=0, links=0, failures=0)
     aborted = None
     user_turns = 0
     while True:
@@ -245,6 +248,27 @@ async def extract_all(extractor, limit: int | None, clock: Clock, turn_clock: bo
             user_turns += 1
         clock.at = users[0].event.ts if (turn_clock and users) else None
         turn_id = turn[0].event.turn_id
+        started = time.perf_counter()
+        try:
+            # The observation pass for the turn's conversation, as the job runs it.
+            seen = await asyncio.wait_for(extractor.observe(turn), TURN_TIMEOUT)
+        except TRANSIENT_JOB_ERRORS as exc:
+            print(f"  stopped at turn {turn_id}: {type(exc).__name__}: {exc}")
+            aborted = f"{type(exc).__name__}: {exc}"
+            break
+        except Exception as exc:  # noqa: BLE001 - the job skips a failing pass too
+            passes["failures"] += 1
+            print(f"  observations for turn {turn_id} FAILED: {type(exc).__name__}: {exc}")
+            await extractor.skip_observing(turn)
+            seen = None
+        if seen is not None:
+            passes["conversations"] += 1
+            passes["calls"] += seen.calls
+            passes["seconds"] += time.perf_counter() - started
+            passes["dropped"] += len(seen.dropped)
+            passes["links"] += seen.links
+            notes = "; ".join(_cut(o.note, 50) for o in seen.stored[:4]) or "-"
+            print(f"  conversation of {seen.turns} turn(s): {len(seen.stored)} observed: {notes}")
         started = time.perf_counter()
         try:
             report = await asyncio.wait_for(extractor.extract_turn(turn), TURN_TIMEOUT)
@@ -292,6 +316,7 @@ async def extract_all(extractor, limit: int | None, clock: Clock, turn_clock: bo
         skipped=dict(skipped),
         failures=failures,
         aborted=aborted,
+        passes=passes,
     )
 
 
@@ -354,7 +379,10 @@ async def replay(args: argparse.Namespace) -> int:
         )
         # The same wiring as LucyApp._build_handlers for the extraction job.
         reconciler = Reconciler(graph, gateway, role="extraction", clock=clock)
-        extractor = Extractor(graph, gateway, clock=clock, reconciler=reconciler)
+        gap = timedelta(minutes=settings.learning.conversation_gap_minutes)
+        extractor = Extractor(
+            graph, gateway, clock=clock, reconciler=reconciler, conversation_gap=gap
+        )
         run = await extract_all(extractor, args.limit, clock, args.turn_clock)
     finally:
         extraction_seconds = time.perf_counter() - started
@@ -369,6 +397,7 @@ async def replay(args: argparse.Namespace) -> int:
     try:
         statements = await graph.list_statements(current_only=False)
         entities = await graph.list_entities()
+        observed = await graph.list_observations()
     finally:
         await graph.close()
         await embedder.aclose()
@@ -415,6 +444,7 @@ async def replay(args: argparse.Namespace) -> int:
         ),
         entities=dict(total=len(entities), by_type=dict(Counter(e.type for e in entities))),
         dropped=sum(len(r.get("dropped", [])) for r in run["rows"]),
+        observations=observation_summary(observed, entities, run["passes"]),
         gold=scored,
         rows=run["rows"],
     )
@@ -423,6 +453,45 @@ async def replay(args: argparse.Namespace) -> int:
     print_report(report)
     print(f"\nreport written to {path}")
     return 0
+
+
+def observation_summary(observed, entities, passes: dict, top: int = 25) -> dict:
+    """Observations by type, and the topics with the most observations."""
+    names = {e.id: e for e in entities}
+    by_topic: dict[int, list] = {}
+    for o in observed:
+        if o.topic_id is not None:
+            by_topic.setdefault(o.topic_id, []).append(o)
+    topics = []
+    for topic_id, items in sorted(by_topic.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        entity = names.get(topic_id)
+        topics.append(
+            dict(
+                name=entity.name if entity else f"#{topic_id}",
+                type=entity.type if entity else "?",
+                observations=len(items),
+                turns=len({o.turn_id for o in items}),
+                conversations=len({o.conversation_start for o in items}),
+                by_type=dict(Counter(o.type.value for o in items)),
+            )
+        )
+    return dict(
+        total=len(observed),
+        by_type=dict(Counter(o.type.value for o in observed)),
+        without_topic=sum(o.topic_id is None for o in observed),
+        topic_entities=len(by_topic),
+        passes=passes,
+        topics=topics[:top],
+        notes=[
+            dict(
+                turn_id=o.turn_id,
+                type=o.type.value,
+                topic=names[o.topic_id].name if o.topic_id in names else None,
+                note=o.note,
+            )
+            for o in observed
+        ],
+    )
 
 
 def print_report(report: dict) -> None:
@@ -441,6 +510,21 @@ def print_report(report: dict) -> None:
         f" by origin {st['by_origin']}; {report['dropped']} candidates dropped"
     )
     print(f"entities: {en['total']}; by type {en['by_type']}")
+    ob = report.get("observations")
+    if ob:
+        p = ob["passes"]
+        print(
+            f"observations: {ob['total']}; by type {ob['by_type']}; {p['conversations']}"
+            f" conversation pass(es), {p['calls']} call(s), {round(p['seconds'], 1)} s,"
+            f" {p['dropped']} dropped, {p['links']} broader-topic link(s),"
+            f" {p['failures']} failed; {ob['without_topic']} without a topic"
+        )
+        print("top topics (observations, turns, conversations):")
+        for t in ob["topics"]:
+            print(
+                f"  {t['name']} ({t['type']}): {t['observations']}, {t['turns']},"
+                f" {t['conversations']}  {t['by_type']}"
+            )
     if t.get("aborted"):
         print(f"STOPPED EARLY: {t['aborted']} (the totals cover only the turns before it)")
     gold = report.get("gold")

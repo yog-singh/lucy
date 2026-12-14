@@ -38,7 +38,11 @@ from lucy.memory.models import (
     EpisodeRecord,
     ForgetResult,
     GraphStats,
+    NewObservation,
     NewStatement,
+    Observation,
+    ObservationCount,
+    ObservationType,
     Origin,
     ProfileVersion,
     ResetResult,
@@ -331,6 +335,52 @@ class GraphStore(Protocol):
         the statements existed. Values outside [0, 1]: `ValueError`, nothing written."""
         ...
 
+    # --- Observations (ADR 0030) -------------------------------------------------
+
+    async def add_observations(
+        self, items: Sequence[tuple[NewObservation, Iterable[int]]]
+    ) -> list[Observation]:
+        """Record observations with their source episodes (at least one each, else
+        `ValueError`) in one transaction, in order; topics resolve to surviving
+        entities. Observations are never retrieved into a prompt, only counted."""
+        ...
+
+    async def replace_observations(
+        self,
+        turn_ids: Iterable[str],
+        items: Sequence[tuple[NewObservation, Iterable[int]]],
+    ) -> list[Observation]:
+        """Delete every observation of `turn_ids`, then record `items` as
+        `add_observations` does, in one transaction (a retried pass does not
+        double them)."""
+        ...
+
+    async def list_observations(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        types: Collection[ObservationType | str] | None = None,
+        topic_id: int | None = None,
+        limit: int | None = None,
+    ) -> list[Observation]:
+        """Observations observed in `[start, end)`, of `types`, about the (resolved)
+        `topic_id`, oldest first; `limit` keeps the earliest. A merged topic's
+        observations are found under the surviving entity."""
+        ...
+
+    async def count_observations(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        types: Collection[ObservationType | str] | None = None,
+        topic_id: int | None = None,
+    ) -> ObservationCount:
+        """How many observations match (as `list_observations`), in how many distinct
+        turns and conversations."""
+        ...
+
     # --- Episodes ---------------------------------------------------------------
 
     async def unextracted_episodes(self, limit: int = 50) -> list[EpisodeRecord]:
@@ -356,6 +406,13 @@ class GraphStore(Protocol):
         self, episode_id: int, n: int, *, types: Sequence[str] | None = ...
     ) -> list[EpisodeRecord]:
         """Up to `n` episodes of `types` preceding `episode_id` in its session, oldest
+        first. Unknown `episode_id`: `GraphNotFoundError`."""
+        ...
+
+    async def episodes_after(
+        self, episode_id: int, n: int, *, types: Sequence[str] | None = ...
+    ) -> list[EpisodeRecord]:
+        """Up to `n` episodes of `types` following `episode_id` in its session, oldest
         first. Unknown `episode_id`: `GraphNotFoundError`."""
         ...
 
@@ -440,8 +497,8 @@ class GraphStore(Protocol):
     # --- Overview, vectors, forget and reset -----------------------------------------
 
     async def stats(self) -> GraphStats:
-        """Counts of episodes, statements, entities and profile versions, from one
-        consistent snapshot."""
+        """Counts of episodes, statements, entities, profile versions and
+        observations, from one consistent snapshot."""
         ...
 
     async def vector_status(self) -> VectorStatus:
@@ -457,13 +514,14 @@ class GraphStore(Protocol):
         self, statement_ids: Iterable[int], *, dry_run: bool = False
     ) -> ForgetResult:
         """Delete statements and every episode of the turns they came from, with the
-        consequences listed in `ForgetResult` (orphaned statements, supersession
-        repair, traces, unreferenced entities, recent profile versions), in one
+        consequences listed in `ForgetResult` (orphaned statements, observations
+        from the deleted episodes, supersession repair, traces, entities referenced
+        by no statement and no observation, recent profile versions), in one
         transaction. With `dry_run`, change nothing and report what would go."""
         ...
 
     async def reset_graph(self) -> ResetResult:
-        """Clear everything derived from the episode log (statements, entities but the
-        user, profile versions, derived metadata, vectors) and mark every episode
+        """Clear everything derived from the episode log (statements, observations,
+        entities but the user, profile versions, derived metadata, vectors) and mark every episode
         unextracted. Episodes, traces and jobs are kept."""
         ...

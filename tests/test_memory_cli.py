@@ -20,7 +20,13 @@ from lucy.core.jobs import JobStatus
 from lucy.memory.extraction import EXTRACT_JOB_KIND, request_extraction
 from lucy.memory.graph_store import SQLiteGraphStore
 from lucy.memory.maintenance import PROFILE_JOB
-from lucy.memory.models import USER_ENTITY_ID, Origin, StatementKind
+from lucy.memory.models import (
+    USER_ENTITY_ID,
+    NewObservation,
+    ObservationType,
+    Origin,
+    StatementKind,
+)
 from lucy.memory.sqlite_jobs import SQLiteJobStore
 from lucy.memory.sqlite_store import SQLiteMemoryStore
 from tests.fakes import Pause, Raise
@@ -189,6 +195,7 @@ async def test_status(prepared: Prepared, open_app) -> None:
     assert "Statements: 3 current, 0 invalidated" in out
     assert "current by kind: fact 2, instruction 1" in out
     assert "Entities: 2\n" in out
+    assert "Observations: 0\n" in out
     assert "Jobs: 1 pending, 0 running, 0 done, 1 failed" in out
     assert f"failed job {failed.id} (memory.decay): RuntimeError: disk on fire" in out
     assert "Vectors missing for hash-bow (256 dimensions): 0 statements, 0 entities" in out
@@ -229,9 +236,22 @@ async def test_about_an_entity(prepared: Prepared, open_app) -> None:
     assert f"#{prepared.rex} Rex (animal), also called: my dog" in out
     assert "Summary: Sam's dog." in out
     assert f"#{prepared.dog} [fact, stated, 0.90] Sam has a dog named Rex" in out
+    assert "Observations:" not in out
     code, out = await run(memory_cli.about, app, "Priyanka")
     assert code == 1 and "No entity is called 'Priyanka'." in out
     assert app.graph is not None
+    when = datetime(2026, 1, 5, tzinfo=UTC)
+    seen = NewObservation(
+        type=ObservationType.MENTIONED,
+        topic_id=prepared.rex,
+        note="Mentioned Rex",
+        turn_id="t1",
+        observed_at=when,
+        conversation_start=when,
+    )
+    await app.graph.add_observations([(seen, prepared.dog_turn[:1])] * 2)
+    _, out = await run(memory_cli.about, app, "Rex")
+    assert "  Observations: 2 in 1 turn and 1 conversation\n" in out
     await app.graph.rename_entity(USER_ENTITY_ID, "Sam Okoro", keep_old_as_alias=False)
     code, out = await run(memory_cli.about, app, "sam")  # a whole word of the name
     assert code == 0 and "#1 Sam Okoro (person)\n" in out
@@ -397,7 +417,7 @@ async def test_forget_previews_and_respects_no(prepared: Prepared, open_app) -> 
     assert f"#{prepared.dog} [fact, stated, 0.90] Sam has a dog named Rex" in out
     assert "3 episodes (every event of the turns they came from):" in out
     assert "User: I have a dog called Rex." in out and "Lucy: Lovely!" in out
-    assert f"1 entity left with no statements: #{prepared.rex} Rex (animal)" in out
+    assert f"1 entity left with no statements or observations: #{prepared.rex} Rex (animal)" in out
     assert "1 profile version written since" in out
     assert rows(prepared.db, "SELECT count(*) FROM statements") == [(3,)]
     assert rows(prepared.db, "SELECT count(*) FROM episodes") == [(9,)]
@@ -408,7 +428,10 @@ async def test_forget_deletes_after_confirmation(prepared: Prepared, open_app) -
     assert app.jobs is not None
     code, out = await run(memory_cli.forget, app, [prepared.dog], confirm=Answers(True))
     assert code == 0
-    assert "Forgotten: 1 statement, 3 episodes, 0 traces, 1 entity, 1 profile version." in out
+    assert (
+        "Forgotten: 1 statement, 3 episodes, 0 traces, 1 entity, 0 observations, 1 profile version."
+        in out
+    )
     assert rows(prepared.db, f"SELECT count(*) FROM statements WHERE id = {prepared.dog}") == [(0,)]
     texts = [r[0] for r in rows(prepared.db, "SELECT payload FROM episodes")]
     assert not any("Rex" in text for text in texts)
@@ -507,7 +530,11 @@ async def test_rebuild_resets_and_requests_extraction(prepared: Prepared, open_a
     assert rows(prepared.db, "SELECT count(*) FROM statements") == [(3,)]
 
     code, out = await run(memory_cli.rebuild, app, confirm=Answers(True))
-    assert code == 0 and "Cleared 3 statements and 1 entity; 6 episodes will be re-extracted" in out
+    assert (
+        code == 0
+        and "Cleared 3 statements, 1 entity and 0 observations; 6 episodes will be re-extracted"
+        in out
+    )
     assert rows(prepared.db, "SELECT count(*) FROM statements") == [(0,)]
     assert rows(prepared.db, "SELECT name FROM entities") == [("User",)]
     [job] = await app.jobs.list_jobs()

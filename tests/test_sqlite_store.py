@@ -47,6 +47,8 @@ LATEST_TABLES = {
     "vector_spaces",
     "memory_meta",
     "reminders",
+    "observations",
+    "observation_sources",
     "sqlite_sequence",  # kept by SQLite for the AUTOINCREMENT of reminders
     *(
         f"{t}_fts{s}"
@@ -183,7 +185,7 @@ async def test_fresh_database_gets_latest_schema(tmp_path: Path) -> None:
     path = tmp_path / "lucy.db"
     async with SQLiteMemoryStore(path):
         pass
-    assert _version(path) == len(migrations.MIGRATIONS) == 6
+    assert _version(path) == len(migrations.MIGRATIONS) == 7
     assert _tables(path) == LATEST_TABLES
 
 

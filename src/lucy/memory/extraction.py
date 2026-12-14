@@ -62,9 +62,19 @@ Rules enforced in code, whatever the model says:
   event although the prompt asks for the new state, so this does not rely on
   the prompt.
 
-A turn is ready once it has a `turn_ended` episode, or once a later content
-episode exists (a turn cut short by a crash); the newest turn is left alone
-while it is still running.
+Readiness depends on `conversation_gap` (`[learning] conversation_gap_minutes`,
+ADR 0030). With a gap of 0, a turn is ready once it has a `turn_ended` episode,
+or once a later content episode exists (a turn cut short by a crash); the newest
+turn is left alone while it is still running. With a gap, a turn is ready once
+its conversation (`conversations`) is closed: no turn of the session started
+within the gap after its last turn ended, and the gap has passed by the
+extractor's clock. Then, before the first of a conversation's turns is
+extracted, the observation pass (`observing.Observer`) runs once over the
+conversation's unobserved turns; statement extraction itself is unchanged (one
+call per turn, the earlier conversation as context). With a gap of 0 there is
+no observation pass. The app requests the job `gap` after each turn ends
+(`request_extraction(delay=...)`, pushed back by a newer turn); a job that finds
+only open conversations enqueues a follow-up for when the oldest one closes.
 
 Safe to run twice: entity resolution finds entities created by an earlier run,
 reconciliation skips statements already stored from the same episodes, and
@@ -78,8 +88,11 @@ turn:abc failed 2 time(s): ..."), which the next attempt reads back: no schema
 change and no payload rewrite is needed. When the same turn has failed
 `max_turn_failures` times in a row, or on the job's last attempt, the turn is
 skipped (its episodes are marked extracted and the failure logged) so later
-turns proceed. Errors listed as transient (server unreachable, unknown role)
-never skip a turn: they only fail the job, so an outage does not discard turns.
+turns proceed. The observation pass fails the same way, recorded under the key
+`conversation:SESSION@START`; when skipped, the conversation's turns are marked
+observed without observations and still get statement extraction. Errors
+listed as transient (server unreachable, unknown role) never skip a turn: they
+only fail the job, so an outage does not discard turns.
 """
 
 from __future__ import annotations
@@ -88,7 +101,7 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel
@@ -102,9 +115,10 @@ from lucy.core.events import (
     UserMessage,
 )
 from lucy.core.gateway import GatewayError, LLMGateway, Preempted, Priority
-from lucy.core.jobs import Handler, Job, JobStore, utc_now
+from lucy.core.jobs import Handler, Job, JobStatus, JobStore, utc_now
 from lucy.core.types import Message, Role
 from lucy.memory import fts
+from lucy.memory.conversations import Conversation, conversation_of
 from lucy.memory.models import (
     DEFAULT_USER_NAME,
     USER_ENTITY_ID,
@@ -114,11 +128,13 @@ from lucy.memory.models import (
     Origin,
     StatementKind,
 )
+from lucy.memory.observing import ObservationReport, Observer
 from lucy.memory.policy import MemoryPolicy
 from lucy.memory.ports import GraphStore
 from lucy.memory.reconcile import Outcome, Reconciler, ReconcileResult
 from lucy.memory.request_guard import transcribed_request
 from lucy.memory.resolution import EntityResolver
+from lucy.memory.sqlite_jobs import SQLiteJobStore
 from lucy.prompts import load_prompt
 
 log = logging.getLogger(__name__)
@@ -250,6 +266,7 @@ class RunReport:
 
     turns: list[TurnReport] = field(default_factory=list)
     more: bool = False
+    observations: list[ObservationReport] = field(default_factory=list)
 
 
 def turn_key(episodes: Sequence[EpisodeRecord]) -> str:
@@ -411,7 +428,9 @@ class Extractor:
     """Runs extraction and reconciliation over unextracted turns.
 
     `resolver` and `reconciler` default to ones built from the same graph,
-    gateway, policy, role and priority.
+    gateway, policy, role and priority. With a `conversation_gap` above 0,
+    turns wait for their conversation to close and `observer` (default: one
+    built the same way) runs the observation pass; see the module docstring.
     """
 
     def __init__(
@@ -427,8 +446,13 @@ class Extractor:
         max_text_chars: int = MAX_TEXT_CHARS,
         resolver: EntityResolver | None = None,
         reconciler: Reconciler | None = None,
+        conversation_gap: timedelta = timedelta(0),
+        observer: Observer | None = None,
     ) -> None:
+        if conversation_gap < timedelta(0):
+            raise ValueError("conversation_gap must not be negative")
         self._graph = graph
+        self.conversation_gap = conversation_gap
         self._gateway = gateway
         self.policy = policy or MemoryPolicy()
         self.role = role
@@ -442,6 +466,11 @@ class Extractor:
         self.reconciler = reconciler or Reconciler(
             graph, gateway, policy=self.policy, role=role, priority=priority, clock=clock
         )
+        self.observer: Observer | None = None
+        if conversation_gap > timedelta(0):
+            self.observer = observer or Observer(
+                graph, gateway, policy=self.policy, role=role, priority=priority, clock=clock
+            )
         self._prompt = load_prompt("extraction")
 
     # --- Finding work ---------------------------------------------------------
@@ -454,10 +483,9 @@ class Extractor:
         """
         if limit <= 0:
             return []
-        pending = await self._graph.unextracted_episodes(limit=max(50, limit * 20))
-        groups: dict[str, list[EpisodeRecord]] = {}
-        for record in pending:
-            groups.setdefault(turn_key([record]), []).append(record)
+        groups = await self._pending_groups(limit)
+        if self.conversation_gap > timedelta(0):
+            return await self._closed_turns(groups, limit)
         keys = list(groups)
         turns: list[list[EpisodeRecord]] = []
         for index, key in enumerate(keys):
@@ -475,6 +503,81 @@ class Extractor:
             content = [r for r in everything if r.extracted_at is None and is_content(r)]
             turns.append(content or groups[key])
         return turns
+
+    async def _pending_groups(self, limit: int) -> dict[str, list[EpisodeRecord]]:
+        pending = await self._graph.unextracted_episodes(limit=max(50, limit * 20))
+        groups: dict[str, list[EpisodeRecord]] = {}
+        for record in pending:
+            groups.setdefault(turn_key([record]), []).append(record)
+        return groups
+
+    async def _closed_turns(
+        self, groups: dict[str, list[EpisodeRecord]], limit: int
+    ) -> list[list[EpisodeRecord]]:
+        """Pending turns of closed conversations, oldest first (turns of open ones are
+        passed over, so another session's closed conversation is not held up)."""
+        now = self._clock()
+        open_keys: set[str] = set()
+        turns: list[list[EpisodeRecord]] = []
+        for key, records in groups.items():
+            if len(turns) >= limit:
+                break
+            if key in open_keys:
+                continue
+            conversation = await conversation_of(
+                self._graph, records[0], self.conversation_gap, now
+            )
+            span = conversation.span(key)
+            if not conversation.closed or span is None:
+                open_keys |= {t.key for t in conversation.turns}
+                continue
+            content = [r for r in span.episodes if r.extracted_at is None and is_content(r)]
+            turns.append(content or records)
+        return turns
+
+    async def waiting_until(self) -> datetime | None:
+        """When the oldest open conversation with pending turns closes (by the
+        extractor's clock), or None if none waits (or there is no gap)."""
+        if self.conversation_gap <= timedelta(0):
+            return None
+        now = self._clock()
+        seen: set[str] = set()
+        for key, records in (await self._pending_groups(1)).items():
+            if key in seen:
+                continue
+            conversation = await conversation_of(
+                self._graph, records[0], self.conversation_gap, now
+            )
+            seen |= {t.key for t in conversation.turns}
+            if not conversation.closed:
+                return conversation.end + self.conversation_gap
+        return None
+
+    # --- Conversations (observation pass) ----------------------------------------
+
+    async def conversation(self, episodes: Sequence[EpisodeRecord]) -> Conversation:
+        """The conversation of the turn made of `episodes`."""
+        first = min(episodes, key=lambda r: r.id)
+        return await conversation_of(self._graph, first, self.conversation_gap, self._clock())
+
+    async def observe(self, episodes: Sequence[EpisodeRecord]) -> ObservationReport | None:
+        """Run the observation pass over the conversation of the turn made of
+        `episodes`, if there is a gap and any of its turns is unobserved."""
+        if self.observer is None:
+            return None
+        conversation = await self.conversation(episodes)
+        pending = await self.observer.unobserved(conversation)
+        if not pending:
+            return None
+        unlearned = await self.unlearned_turns(t.turn_id for t in pending)
+        return await self.observer.observe(conversation, list(unlearned))
+
+    async def skip_observing(self, episodes: Sequence[EpisodeRecord]) -> None:
+        """Mark the conversation of `episodes` observed without observing it."""
+        if self.observer is None:
+            return
+        conversation = await self.conversation(episodes)
+        await self.observer.mark(await self.observer.unobserved(conversation))
 
     # --- One turn -------------------------------------------------------------
 
@@ -639,6 +742,9 @@ class Extractor:
             turns = await self.ready_turns(1)
             if not turns:
                 return report
+            observed = await self.observe(turns[0])
+            if observed is not None:
+                report.observations.append(observed)
             report.turns.append(await self.extract_turn(turns[0]))
         report.more = bool(await self.ready_turns(1))
         return report
@@ -801,11 +907,32 @@ def previous_failure(job: Job) -> tuple[str, int] | None:
     return None if match is None else (match.group(1), int(match.group(2)))
 
 
-async def request_extraction(job_store: JobStore, *, max_attempts: int = 5) -> Job:
-    """Enqueue an extraction job, unless one is already pending or running."""
-    return await job_store.enqueue(
-        EXTRACT_JOB_KIND, {}, dedupe_key=EXTRACT_JOB_KIND, max_attempts=max_attempts
+async def request_extraction(
+    job_store: JobStore, *, delay: float = 0.0, max_attempts: int = 5
+) -> Job:
+    """Ask for an extraction job `delay` seconds from now (real time, as the queue uses).
+
+    Deduplicated: a pending job is pushed back to that time (after each turn,
+    with the conversation gap as `delay`, so a newer turn postpones it), and a
+    request with no delay brings a later pending job forward to now (at
+    startup). A running job is left alone. Moving a pending job needs the
+    SQLite job store; with another store the request only deduplicates.
+    """
+    due = utc_now() + timedelta(seconds=delay) if delay > 0 else None
+    job = await job_store.enqueue(
+        EXTRACT_JOB_KIND,
+        {},
+        dedupe_key=EXTRACT_JOB_KIND,
+        run_after=due,
+        max_attempts=max_attempts,
     )
+    if job.status is not JobStatus.PENDING or not isinstance(job_store, SQLiteJobStore):
+        return job
+    if due is not None and job.run_after < due:
+        await job_store.postpone(job.id, due)
+    elif due is None:
+        await job_store.advance(job.id)
+    return job
 
 
 def extraction_handler(
@@ -832,8 +959,9 @@ def extraction_handler(
         for _ in range(max_turns):
             turns = await extractor.ready_turns(1)
             if not turns:
-                return
+                break
             turn = turns[0]
+            await observe(job, turn, previous)
             key = turn_key(turn)
             try:
                 await extractor.extract_turn(turn)
@@ -856,17 +984,60 @@ def extraction_handler(
                 await extractor.skip_turn(turn, f"failed {failures} time(s): {exc}")
         if await extractor.ready_turns(1):
             await _continue(job_store, job)
+            return
+        until = await extractor.waiting_until()
+        if until is not None:
+            # An open conversation: come back when it closes (a newer turn's
+            # request may come first, which is fine).
+            await _continue(job_store, job, run_after=until + timedelta(seconds=EXTRACT_SLACK))
+
+    async def observe(job: Job, turn: Sequence[EpisodeRecord], previous: Any) -> None:
+        """The observation pass for `turn`'s conversation, with the turn failure rules."""
+        try:
+            await extractor.observe(turn)
+        except Preempted:
+            raise
+        except transient_errors:
+            raise
+        except Exception as exc:
+            conversation = await extractor.conversation(turn)
+            key = f"conversation:{conversation.key}"
+            failures = 1 + (previous[1] if previous and previous[0] == key else 0)
+            if failures < max_turn_failures and job.attempts < job.max_attempts:
+                raise TurnFailedError(key, failures, exc) from exc
+            log.error(
+                "skipping observations of %s after %d failure(s): %s: %s",
+                key,
+                failures,
+                type(exc).__name__,
+                exc,
+                exc_info=exc,
+            )
+            await extractor.skip_observing(turn)
 
     return handle
 
 
-async def _continue(job_store: JobStore, job: Job) -> Any:
+#: Seconds added to a delayed extraction request, so the conversation is surely
+#: closed by the extractor's clock when the job runs.
+EXTRACT_SLACK: Final = 1.0
+
+
+async def _continue(job_store: JobStore, job: Job, *, run_after: datetime | None = None) -> Any:
     """Enqueue a follow-up extraction job (see `CONTINUE_DEDUPE_KEY`)."""
     follow = await job_store.enqueue(
-        EXTRACT_JOB_KIND, {}, dedupe_key=EXTRACT_JOB_KIND, max_attempts=job.max_attempts
+        EXTRACT_JOB_KIND,
+        {},
+        dedupe_key=EXTRACT_JOB_KIND,
+        run_after=run_after,
+        max_attempts=job.max_attempts,
     )
     if follow.id == job.id:
         follow = await job_store.enqueue(
-            EXTRACT_JOB_KIND, {}, dedupe_key=CONTINUE_DEDUPE_KEY, max_attempts=job.max_attempts
+            EXTRACT_JOB_KIND,
+            {},
+            dedupe_key=CONTINUE_DEDUPE_KEY,
+            run_after=run_after,
+            max_attempts=job.max_attempts,
         )
     return follow

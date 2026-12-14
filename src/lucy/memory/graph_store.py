@@ -57,7 +57,11 @@ from lucy.memory.models import (
     EpisodeRecord,
     ForgetResult,
     GraphStats,
+    NewObservation,
     NewStatement,
+    Observation,
+    ObservationCount,
+    ObservationType,
     Origin,
     ProfileVersion,
     ResetResult,
@@ -160,6 +164,32 @@ def _statement(row: Sequence[Any]) -> Statement:
         last_observed_at=datetime.fromisoformat(row[14]),
         sources=json.loads(row[15]),
     )
+
+
+_OBSERVATION_COLUMNS = (
+    "o.id, o.type, o.topic_id, o.note, o.turn_id, o.observed_at, o.conversation_start,"
+    " o.recorded_at,"
+    " (SELECT json_group_array(episode_id) FROM (SELECT episode_id FROM observation_sources"
+    " WHERE observation_id = o.id ORDER BY episode_id))"
+)
+
+
+def _observation(row: Sequence[Any]) -> Observation:
+    return Observation(
+        id=row[0],
+        type=ObservationType(row[1]),
+        topic_id=row[2],
+        note=row[3],
+        turn_id=row[4],
+        observed_at=datetime.fromisoformat(row[5]),
+        conversation_start=datetime.fromisoformat(row[6]),
+        recorded_at=datetime.fromisoformat(row[7]),
+        sources=json.loads(row[8]),
+    )
+
+
+def _observation_types(types: Collection[ObservationType | str] | None) -> list[str] | None:
+    return None if types is None else sorted({ObservationType(t).value for t in types})
 
 
 def _episode(row: Sequence[Any]) -> EpisodeRecord:
@@ -679,10 +709,11 @@ class SQLiteGraphStore:
 
         Both ids are first resolved to their surviving entities, so merging into
         (or from) an entity that was itself merged works. In one transaction:
-        every statement with the source as subject or object is repointed to the
-        target; the source's name and aliases become target aliases; the source
-        gets `merged_into` = target, as does every entity previously merged into
-        the source (chains stay one hop); the source's vectors are removed. No
+        every statement with the source as subject or object, and every
+        observation with it as topic, is repointed to the target; the source's
+        name and aliases become target aliases; the source gets `merged_into` =
+        target, as does every entity previously merged into the source (chains
+        stay one hop); the source's vectors are removed. No
         statement is lost and lookups by any old name find the target. Merging
         an entity with itself is a no-op. The user entity can absorb others but
         cannot be merged away (`GraphStoreError`).
@@ -716,6 +747,9 @@ class SQLiteGraphStore:
                 )
                 await conn.execute(
                     "UPDATE statements SET object_id = ? WHERE object_id = ?", (target, source)
+                )
+                await conn.execute(
+                    "UPDATE observations SET topic_id = ? WHERE topic_id = ?", (target, source)
                 )
                 await self._vectors.set_subject(conn, moved, target)
                 await conn.execute(
@@ -1369,6 +1403,28 @@ class SQLiteGraphStore:
             )
         return [_episode(row) for row in rows]
 
+    async def episodes_after(
+        self, episode_id: int, n: int, *, types: Sequence[str] | None = CONTENT_EPISODE_TYPES
+    ) -> list[EpisodeRecord]:
+        """Up to `n` episodes of the given `types` (None: all) following `episode_id`
+        in its session, oldest first: where its conversation goes on (ADR 0030).
+
+        Raises `GraphNotFoundError` if `episode_id` does not exist.
+        """
+        async with self._read() as conn:
+            row = await _one(conn, "SELECT session_id FROM episodes WHERE id = ?", (episode_id,))
+            if row is None:
+                raise GraphNotFoundError(f"episode {episode_id} does not exist")
+            if n <= 0:
+                return []
+            sql = "SELECT id, payload, extracted_at FROM episodes WHERE session_id = ? AND id > ?"
+            params: list[Any] = [row[0], episode_id]
+            if types is not None:
+                sql += " AND type IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(list(types)))
+            rows = await _all(conn, f"{sql} ORDER BY id LIMIT ?", [*params, n])
+        return [_episode(row) for row in rows]
+
     async def episodes_between(
         self,
         start: datetime,
@@ -1453,6 +1509,159 @@ class SQLiteGraphStore:
                 params,
             )
         return [_statement(row) for row in rows]
+
+    # --- Observations (ADR 0030) ------------------------------------------------
+
+    async def add_observations(
+        self, items: Sequence[tuple[NewObservation, Iterable[int]]]
+    ) -> list[Observation]:
+        """Record observations with their source episodes, in one transaction, in order.
+
+        Each needs at least one source episode (`ValueError` otherwise), so that
+        forgetting a turn also forgets what was observed in it. Topics resolve to
+        surviving entities. Unknown topic ids raise `GraphNotFoundError`, unknown
+        episode ids `GraphStoreError`; either way nothing is stored. Nothing is
+        embedded: observations are counted, never searched or retrieved.
+        """
+        return await self._store_observations((), items)
+
+    async def replace_observations(
+        self,
+        turn_ids: Iterable[str],
+        items: Sequence[tuple[NewObservation, Iterable[int]]],
+    ) -> list[Observation]:
+        """Delete every observation of `turn_ids`, then record `items` (as
+        `add_observations`), in one transaction.
+
+        Used by the observation pass, so a retried pass replaces what an earlier
+        attempt wrote instead of adding to it. On any error nothing changes.
+        """
+        return await self._store_observations(list(turn_ids), items)
+
+    async def _store_observations(
+        self,
+        replace_turns: Sequence[str],
+        items: Sequence[tuple[NewObservation, Iterable[int]]],
+    ) -> list[Observation]:
+        items = [(new, list(episodes)) for new, episodes in items]
+        if any(not episodes for _, episodes in items):
+            raise ValueError("an observation needs at least one source episode")
+        if not items and not replace_turns:
+            return []
+        now = _ts(self._now())
+        async with self._write() as conn:
+            if replace_turns:
+                await conn.execute(
+                    "DELETE FROM observations WHERE turn_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(list(replace_turns)),),
+                )
+            ids: list[int] = []
+            for new, episodes in items:
+                topic = None if new.topic_id is None else await self._root(conn, new.topic_id)
+                row = await _one(
+                    conn,
+                    "INSERT INTO observations (type, topic_id, note, turn_id, observed_at,"
+                    " conversation_start, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    (
+                        new.type.value,
+                        topic,
+                        new.note,
+                        new.turn_id,
+                        _ts(new.observed_at),
+                        _ts(new.conversation_start),
+                        now,
+                    ),
+                )
+                await conn.execute(
+                    "INSERT OR IGNORE INTO observation_sources (observation_id, episode_id)"
+                    " SELECT ?, value FROM json_each(?)",
+                    (row[0], _ids(episodes)),
+                )
+                ids.append(row[0])
+            rows = await _all(
+                conn,
+                f"SELECT {_OBSERVATION_COLUMNS} FROM observations o"
+                " WHERE o.id IN (SELECT value FROM json_each(?)) ORDER BY o.id",
+                (_ids(ids),),
+            )
+        return [_observation(row) for row in rows]
+
+    async def _observation_filter(
+        self,
+        conn: aiosqlite.Connection,
+        start: datetime | None,
+        end: datetime | None,
+        types: Collection[ObservationType | str] | None,
+        topic_id: int | None,
+    ) -> tuple[list[str], list[Any]] | None:
+        """WHERE clauses and parameters for the observation filters; None if none can match."""
+        type_list = _observation_types(types)
+        if type_list == []:
+            return None
+        where, params = ["1"], []
+        if start is not None:
+            where.append("o.observed_at >= ?")
+            params.append(_ts(start))
+        if end is not None:
+            where.append("o.observed_at < ?")
+            params.append(_ts(end))
+        if type_list is not None:
+            where.append(f"o.type IN ({', '.join('?' for _ in type_list)})")
+            params.extend(type_list)
+        if topic_id is not None:
+            where.append("o.topic_id = ?")
+            params.append(await self._root(conn, topic_id))
+        return where, params
+
+    async def list_observations(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        types: Collection[ObservationType | str] | None = None,
+        topic_id: int | None = None,
+        limit: int | None = None,
+    ) -> list[Observation]:
+        """Observations whose `observed_at` is in `[start, end)` (either bound optional),
+        of `types`, about the (resolved) `topic_id`, oldest first (ties by id).
+
+        `limit` keeps the earliest. An unknown `topic_id` raises `GraphNotFoundError`.
+        """
+        async with self._read() as conn:
+            found = await self._observation_filter(conn, start, end, types, topic_id)
+            if found is None:
+                return []
+            where, params = found
+            rows = await _all(
+                conn,
+                f"SELECT {_OBSERVATION_COLUMNS} FROM observations o"
+                f" WHERE {' AND '.join(where)} ORDER BY o.observed_at, o.id LIMIT ?",
+                [*params, -1 if limit is None else limit],
+            )
+        return [_observation(row) for row in rows]
+
+    async def count_observations(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        types: Collection[ObservationType | str] | None = None,
+        topic_id: int | None = None,
+    ) -> ObservationCount:
+        """How many observations match (filters as `list_observations`), and in how many
+        distinct turns and conversations (by `conversation_start`)."""
+        async with self._read() as conn:
+            found = await self._observation_filter(conn, start, end, types, topic_id)
+            if found is None:
+                return ObservationCount()
+            where, params = found
+            row = await _one(
+                conn,
+                "SELECT count(*), count(DISTINCT o.turn_id), count(DISTINCT o.conversation_start)"
+                f" FROM observations o WHERE {' AND '.join(where)}",
+                params,
+            )
+        return ObservationCount(observations=row[0], turns=row[1], conversations=row[2])
 
     # --- Profile --------------------------------------------------------------
 
@@ -1610,7 +1819,8 @@ class SQLiteGraphStore:
         return {row[0]: (row[1], f"{row[1]}:{row[2]}:{row[3]}") for row in rows}
 
     async def stats(self) -> GraphStats:
-        """Counts of episodes, statements, entities and profile versions (one snapshot)."""
+        """Counts of episodes, statements, entities, profile versions and observations
+        (one snapshot)."""
         now = _ts(self._now())
         async with self._read() as conn:
             episodes, unextracted = await _one(
@@ -1632,6 +1842,7 @@ class SQLiteGraphStore:
                 " coalesce(sum(merged_into IS NOT NULL), 0) FROM entities",
             )
             (profiles,) = await _one(conn, "SELECT count(*) FROM profile_versions")
+            (observations,) = await _one(conn, "SELECT count(*) FROM observations")
         current = sum(row[1] for row in by_kind)
         return GraphStats(
             episodes=episodes,
@@ -1642,6 +1853,7 @@ class SQLiteGraphStore:
             entities=entities,
             entities_merged=merged,
             profile_versions=profiles,
+            observations=observations,
         )
 
     # --- Vector index maintenance ---------------------------------------------
@@ -1779,13 +1991,16 @@ class SQLiteGraphStore:
            trace containing a deleted statement's text or a deleted episode's
            text (at least `MIN_TRACE_NEEDLE` characters): traces copy memory and
            conversation into prompts.
-        5. Entities that were subject or object of a deleted statement and are
-           now referenced by no statement are deleted (with entities merged into
-           them); surviving ones have their summary cleared, since it may have
-           been generated from forgotten statements. The user entity is kept.
+        5. Entities that were subject or object of a deleted statement, or topic
+           of a deleted observation, and are now referenced by no statement and
+           no observation are deleted (with entities merged into them).
+           Surviving subjects and objects of deleted statements have their
+           summary cleared, since it may have been generated from forgotten
+           statements. The user entity is kept.
         6. Profile versions created at or after the earliest deleted statement's
            `recorded_at` are deleted; the profile should be regenerated.
         7. Vectors and full-text rows of everything deleted are removed.
+        8. Every observation with a source among the deleted episodes is deleted.
 
         Unknown ids are ignored. With `dry_run`, nothing is changed and the
         result says what would be deleted (for a confirmation prompt).
@@ -1839,6 +2054,14 @@ class SQLiteGraphStore:
             ]
             deleted = sorted(set(req) | set(orphans))
             deleted_json = _ids(deleted)
+            observation_rows = await _all(
+                conn,
+                "SELECT o.id, o.topic_id FROM observations o WHERE EXISTS"
+                " (SELECT 1 FROM observation_sources os WHERE os.observation_id = o.id"
+                "  AND os.episode_id IN (SELECT value FROM json_each(?))) ORDER BY o.id",
+                (_ids(episodes),),
+            )
+            observations = [r[0] for r in observation_rows]
             info = await _all(
                 conn,
                 "SELECT id, subject_id, object_id, text, recorded_at, superseded_by"
@@ -1887,6 +2110,12 @@ class SQLiteGraphStore:
             )
             await self._vectors.delete_statements(conn, deleted)
 
+            # 8. Observations (their sources go by cascade), before their episodes.
+            await conn.execute(
+                "DELETE FROM observations WHERE id IN (SELECT value FROM json_each(?))",
+                (_ids(observations),),
+            )
+
             # 1. Episodes.
             await conn.execute(
                 "DELETE FROM episodes WHERE id IN (SELECT value FROM json_each(?))",
@@ -1912,15 +2141,16 @@ class SQLiteGraphStore:
                     traces.add(row[0])
 
             # 5. Entities.
-            touched = sorted(
-                ({r[1] for r in info} | {r[2] for r in info if r[2] is not None}) - {USER_ENTITY_ID}
-            )
+            by_statement = {r[1] for r in info} | {r[2] for r in info if r[2] is not None}
+            by_observation = {r[1] for r in observation_rows if r[1] is not None}
+            touched = sorted((by_statement | by_observation) - {USER_ENTITY_ID})
             removed_entities: list[int] = []
             cleared: list[int] = []
             for eid in touched:
                 used = await _one(
                     conn,
-                    "SELECT 1 FROM statements WHERE subject_id = ?1 OR object_id = ?1 LIMIT 1",
+                    "SELECT 1 FROM statements WHERE subject_id = ?1 OR object_id = ?1"
+                    " UNION ALL SELECT 1 FROM observations WHERE topic_id = ?1 LIMIT 1",
                     (eid,),
                 )
                 if used is None:
@@ -1939,7 +2169,7 @@ class SQLiteGraphStore:
                     )
                     await self._vectors.delete_entities(conn, group)
                     removed_entities.extend(group)
-                else:
+                elif eid in by_statement:
                     async with conn.execute(
                         "UPDATE entities SET summary = NULL, updated_at = ?"
                         " WHERE id = ? AND summary IS NOT NULL",
@@ -1965,6 +2195,7 @@ class SQLiteGraphStore:
                 reopened_statement_ids=reopened,
                 repointed_statement_ids=repointed,
                 profile_versions_deleted=profiles,
+                observation_ids=observations,
             )
         return result
 
@@ -1974,14 +2205,18 @@ class SQLiteGraphStore:
         In one transaction: deletes all statements and their sources, all
         entities except the user entity (which keeps its id and is reset to its
         initial state: type "person", name "User", no aliases or summary), all
-        profile versions, the derived metadata (`memory_meta` keys starting with
-        `DERIVED_META_PREFIX`) and the whole vector index; rebuilds the full-text
-        indexes; and sets `extracted_at` to NULL on every episode. Episodes,
-        traces and jobs are untouched.
+        observations and their sources, all profile versions, the derived
+        metadata (`memory_meta` keys starting with `DERIVED_META_PREFIX`) and the
+        whole vector index; rebuilds the full-text indexes; and sets
+        `extracted_at` to NULL on every episode. Episodes, traces and jobs are
+        untouched.
         """
         now = _ts(self._now())
         async with self._write() as conn:
             statements = (await _one(conn, "SELECT count(*) FROM statements"))[0]
+            await conn.execute("DELETE FROM observation_sources")
+            async with conn.execute("DELETE FROM observations") as c:
+                observations = c.rowcount
             await conn.execute("DELETE FROM statement_sources")
             await conn.execute("DELETE FROM statements")
             async with conn.execute("DELETE FROM entities WHERE id <> ?", (USER_ENTITY_ID,)) as c:
@@ -2010,4 +2245,5 @@ class SQLiteGraphStore:
             entities_deleted=entities,
             profile_versions_deleted=profiles,
             episodes_reset=episodes,
+            observations_deleted=observations,
         )
