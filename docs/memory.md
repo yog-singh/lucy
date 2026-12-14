@@ -68,7 +68,10 @@ Decisions are stored as an entity of type `decision` with statements for the opt
 ## The learning loop
 
 ```
-turn ends
+conversation goes quiet (5 minutes without a turn)
+   │
+   ▼
+observe ──► observations
    │
    ▼
 1. Extract ──► 2. Reconcile ──► graph
@@ -83,7 +86,9 @@ All steps run in the background lane (ADR 0005) using the `extraction` and `summ
 
 ### 1. Extract
 
-After each turn, a job reads the new episodes with a little surrounding conversation and produces candidate statements as structured output: subject, predicate, object, text, kind, origin and any time expressions ("since March", "next Friday") resolved to dates.
+Learning waits until a conversation has gone quiet (ADR 0030). A conversation is a run of turns in one session where each turn starts less than `[learning] conversation_gap_minutes` (default 5) after the previous one ended. Once no turn has started for that long, a job first notes what the user did in the conversation (observations, below), then reads each new turn with a little earlier conversation and produces candidate statements as structured output: subject, predicate, object, text, kind, origin and any time expressions ("since March", "next Friday") resolved to dates. With the gap at 0, each turn is extracted as soon as it ends and nothing is observed.
+
+Observations are notes that something happened, not beliefs: the user asked about a subject (`asked_about`), brought one up (`mentioned`), asked Lucy to do something (`request`), or reacted to an answer (`reaction`: "shorter", "that's wrong", a rephrased question, an interruption). Each has a topic entity or none, a one-sentence note, the turn's time and its source episodes. They are never put in a chat prompt; the next stage counts them per topic to infer focus and interest.
 
 Entity mentions are resolved against existing entities in three steps: exact name or alias match, then embedding similarity, then an LLM check for ambiguous cases. Unmatched mentions create new entities.
 
@@ -154,7 +159,7 @@ As implemented (`SQLiteGraphStore.forget_statements`, one transaction, with a `d
 2. The requested statements are deleted, along with any statement left with no source. A statement that still has a source elsewhere survives.
 3. A statement that had been superseded by a forgotten one is pointed at the next surviving successor, or reopened as current if there is none. This matches what a rebuild from the remaining log would produce.
 4. Traces of those turns are deleted, plus any other trace that contains the forgotten text.
-5. Entities left with no statements are deleted. Surviving entities touched by the deletion have their summary cleared.
+5. Observations with a source among the deleted episodes are deleted. Entities left with no statements and no observations are deleted. Surviving entities touched by a deleted statement have their summary cleared.
 6. Profile versions written since the earliest forgotten statement are deleted; the profile is regenerated.
 
 Known gap: if the same information was repeated in turns that sourced no forgotten statement, those turns remain. The forget command should first collect related statements and show the preview.
@@ -219,6 +224,29 @@ CREATE TABLE profile_versions (
 
 The implemented schema (migration 4) follows this sketch with added constraints. The user is entity id 1, created by the migration and never deleted or merged away.
 
+Observations (migration 7, ADR 0030) are notes that something happened in a turn, not beliefs. They are counted later to infer what the user is focused on, and are never retrieved into a chat prompt or embedded.
+
+```sql
+CREATE TABLE observations (
+  id INTEGER PRIMARY KEY,
+  type TEXT NOT NULL,                -- asked_about | mentioned | request | reaction
+  topic_id INTEGER REFERENCES entities(id),  -- NULL when there is no topic
+  note TEXT NOT NULL,                -- one sentence: "Asked for Nvidia's share price"
+  turn_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,         -- the time of the turn
+  conversation_start TEXT NOT NULL,  -- first turn of its conversation; identifies it
+  recorded_at TEXT NOT NULL
+);
+
+CREATE TABLE observation_sources (   -- at least one per observation
+  observation_id INTEGER NOT NULL REFERENCES observations(id) ON DELETE CASCADE,
+  episode_id INTEGER NOT NULL REFERENCES episodes(id),
+  PRIMARY KEY (observation_id, episode_id)
+);
+```
+
+A topic is an entity of type `topic`, or the existing person, organisation or place it names. A topic entity may have no statements: its observations keep it in use, so forget only deletes an entity left with neither. Merging entities moves the loser's observations to the survivor, as it does statements. `reset_graph` (and so `lucy memory rebuild`) deletes all observations, and `lucy memory status` counts them.
+
 Derived indexes, both rebuildable:
 
 - `sqlite-vec` tables of statement and entity embeddings, one set per embedding model and dimension. Search only uses the current model's vectors; after an embedder swap, a background job re-embeds what is missing.
@@ -244,7 +272,7 @@ All LLM roles use `gemma4:12b-mlx` with thinking off; the embedder is `embedding
 
 ### Extraction and reconciliation
 
-- Runs as the background job `memory.extract` after each turn, one structured-output call per turn plus one per candidate that resembles something already known. About 2 seconds per turn.
+- Runs as the background job `memory.extract` once the turn's conversation has gone quiet (see "Conversations and observations" below), one structured-output call per turn plus one per candidate that resembles something already known. About 2 seconds per turn. The context is still the earlier conversation only; later turns are not shown, so the same fact is not extracted twice.
 - Statements come only from what the user said. Lucy's replies and tool results are context. Extraction never emits inferred statements; inference belongs to reflection.
 - A single choice or order produces nothing. A preference is stored only when stated as one ("I always", "I can't stand"). A short-term plan is not a goal and produces nothing.
 - A new person or thing must come with a statement linking it to the user; unlinked new entities are logged.
@@ -255,6 +283,18 @@ All LLM roles use `gemma4:12b-mlx` with thinking off; the embedder is `embedding
 - A turn of a session started with `--no-learn` (`lucy chat`, `voice` or `listen`) is logged as usual with a `NotLearned` record before its message, and memory is still read. Extraction skips such a turn as it skips a guest's: no model call, nothing stored, marked as processed, and left out of the context shown for other turns. The record is in the episode log, so the turn is skipped again after `lucy memory rebuild`.
 - Code guard rails override the model: an inference never supersedes a stated statement; a statement is never superseded by one about a different subject; statements from the same turn are not reconciled against each other; near-identical additions become reinforcements.
 - Confidence: stated starts at 0.9, inferred at 0.4, and each reinforcement moves it a quarter of the way to 1.0.
+
+### Conversations and observations (ADR 0030 stage 2)
+
+- `lucy.memory.conversations` splits a session's episodes into turns (first to last episode) and conversations (a turn starting `conversation_gap_minutes` or more after the previous one ended starts a new one). A turn is ready for extraction once its conversation is closed: a later turn of the session started after the gap, or the gap has passed by the extractor's clock. Turns of an open conversation are passed over, so another session's closed conversation is not held up.
+- The app requests the extraction job for the gap (plus a second) after each turn ends; a pending request is pushed back by a newer turn, as the profile rewrite is. At startup, `lucy memory work` and `lucy memory rebuild` it is requested at once (a delayed request is brought forward). A job that finds only open conversations enqueues a follow-up for when the oldest one closes. The eval harnesses use a gap of 0.
+- The observation pass (`lucy.memory.observing.Observer`) runs before the first of a conversation's turns is extracted: one call on the `extraction` role per chunk of at most 10 user turns (prompt `observations`), the earlier part of the conversation as context. The output has an entry for every numbered turn, each with a list of notes: type, topic (name and type) or null, broader topic or null, and the note. With a flat list of notes instead, `gemma4:12b-mlx` returned nothing for a whole chunk that began with small talk; listing every turn makes it go through them one by one. Turns nothing is learned from (a guest's, `--no-learn`) and turns without a user message are not shown and get nothing.
+- In code: a `PlaybackInterrupted` episode gives a `reaction` ("Interrupted Lucy's reply") without a model call; an item with an empty note or a turn number outside the chunk is dropped and counted.
+- Topics are resolved with the entity resolver in a mode that ignores the type on the name or alias step and applies no type penalty on the similarity step, so a "topic" Nvidia lands on the organisation Nvidia. A new topic entity gets the model's type, or `topic`. Statement entities are resolved as before. A topic that is the user is dropped.
+- A broader topic is resolved the same way and linked by one statement, `topic part_of broader` (fact, inferred, "Stripe IPO is part of Stripe"), skipped when a current one exists; no reconcile call. Being inferred, the link decays like other inferred statements.
+- Sources are the turn's user messages (and the interruption episode); `observed_at` is the turn's first user message; `conversation_start` is the start of the conversation's first turn, the same for all its turns. A chunk's write replaces what its turns already had (`replace_observations`), and turns are marked observed (a `derived.` meta key, cleared by a rebuild) only afterwards, so a retried job does not double them.
+- Failures follow the extraction job's rules: an outage fails the job without skipping; a conversation whose pass fails `max_turn_failures` times is marked observed without observations, and its turns still get statement extraction.
+- `lucy memory about NAME` shows how many observations an entity has; `checks/learning_replay` reports them by type and the topics with the most.
 
 ### Reflection
 

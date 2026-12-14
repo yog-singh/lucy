@@ -79,7 +79,7 @@ def learning_settings(
         llm=LLMSettings(roles=roles),
         embedder=AdapterConfig(adapter="hash") if embedder else None,
         memory=AdapterConfig(adapter="sqlite", options={"path": str(db)}),
-        learning=learning or LearningSettings(),
+        learning=learning or LearningSettings(conversation_gap_minutes=0),
         retrieval=retrieval or HASHING_RETRIEVAL_SETTINGS,
     )
 

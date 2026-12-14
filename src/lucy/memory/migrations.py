@@ -203,5 +203,31 @@ MIGRATIONS: Final[tuple[str, ...]] = (
     );
     CREATE INDEX reminders_due ON reminders(status, due_at);
     """,
+    # 7: observations (ADR 0030): notes that something happened in a turn, never
+    # beliefs and never retrieved into a prompt; counted per topic later.
+    """
+    CREATE TABLE observations (
+      id                 INTEGER PRIMARY KEY,
+      type               TEXT NOT NULL CHECK (type IN
+                           ('asked_about', 'mentioned', 'request', 'reaction')),
+      topic_id           INTEGER REFERENCES entities(id),  -- NULL: no topic
+      note               TEXT NOT NULL CHECK (note <> ''),
+      turn_id            TEXT NOT NULL CHECK (turn_id <> ''),
+      observed_at        TEXT NOT NULL,            -- ISO 8601 UTC, fixed width; the turn's time
+      conversation_start TEXT NOT NULL,            -- first turn of its conversation (identifies it)
+      recorded_at        TEXT NOT NULL,
+      CHECK (conversation_start <= observed_at)
+    );
+    CREATE INDEX observations_time ON observations(observed_at, type);
+    CREATE INDEX observations_topic ON observations(topic_id, observed_at)
+      WHERE topic_id IS NOT NULL;
+
+    CREATE TABLE observation_sources (
+      observation_id INTEGER NOT NULL REFERENCES observations(id) ON DELETE CASCADE,
+      episode_id     INTEGER NOT NULL REFERENCES episodes(id),
+      PRIMARY KEY (observation_id, episode_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX observation_sources_episode ON observation_sources(episode_id, observation_id);
+    """,
 )
 """Ordered SQL scripts; the schema version after applying `MIGRATIONS[:n]` is `n`."""

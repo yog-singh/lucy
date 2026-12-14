@@ -154,7 +154,9 @@ async def test_clock_drives_the_memory_components(tmp_path: Path) -> None:
 async def test_retrieval_and_decay_settings_are_applied(tmp_path: Path) -> None:
     clock = Clock(datetime(2026, 1, 1, tzinfo=UTC))
     retrieval = RetrievalSettings(vector_min_similarity=0.4, max_statements=3)
-    learning = LearningSettings(decay_grace_days=0, decay_half_life_days=10)
+    learning = LearningSettings(
+        decay_grace_days=0, decay_half_life_days=10, conversation_gap_minutes=0
+    )
     app = make_app(
         tmp_path / "lucy.db",
         Models(),

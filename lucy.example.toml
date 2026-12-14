@@ -230,6 +230,11 @@ enabled                    = true
 maintenance_interval_hours = 24
 # Turns one extraction job processes before handing over to a follow-up job.
 extract_max_turns          = 4
+# Minutes without a turn after which a conversation counts as over (ADR 0030).
+# Lucy learns from a conversation once it is over: what was said and asked
+# (observations, one pass per conversation), then statements turn by turn.
+# 0 learns from each turn as soon as it ends, without observations.
+conversation_gap_minutes   = 5
 # How long an inferred statement (a habit or preference Lucy worked out) keeps
 # its confidence after it was last observed, and how fast it fades after that
 # (halving every `decay_half_life_days`). With 30 / 30, a weekly habit that stops

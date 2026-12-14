@@ -212,6 +212,7 @@ async def status(app: LucyApp, out: TextIO) -> int:
         _write(out, f"  current by kind: {kinds}")
     merged = f" ({stats.entities_merged} merged away)" if stats.entities_merged else ""
     _write(out, f"Entities: {stats.entities}{merged}")
+    _write(out, f"Observations: {stats.observations}")
 
     counts = await jobs.counts()
     _write(out, "Jobs: " + ", ".join(f"{counts[s]} {s.value}" for s in JobStatus))
@@ -322,7 +323,8 @@ async def search(app: LucyApp, out: TextIO, query: str, *, limit: int = 20) -> i
 
 
 async def about(app: LucyApp, out: TextIO, name: str) -> int:
-    """The entities called `name`, with summary, aliases and current statements.
+    """The entities called `name`, with summary, aliases, how many observations are
+    about them (ADR 0030; shown when there are any) and current statements.
 
     Exact names and aliases first (ignoring case); failing that, entities with
     `name` as whole words in a name ("Mira" finds "Mira Okafor"); failing that,
@@ -356,6 +358,13 @@ async def about(app: LucyApp, out: TextIO, name: str) -> int:
         _write(out, entity_line(entity))
         if entity.summary:
             _write(out, f"  Summary: {entity.summary}")
+        seen = await graph.count_observations(topic_id=entity.id)
+        if seen.observations:
+            _write(
+                out,
+                f"  Observations: {seen.observations} in {_plural(seen.turns, 'turn')}"
+                f" and {_plural(seen.conversations, 'conversation')}",
+            )
         statements = await graph.neighbours(entity.id)
         _write(out, f"  Current statements ({len(statements)}):")
         for statement in statements:
@@ -593,10 +602,12 @@ async def forget(
     for record in episodes:
         _write(out, f"    {episode_line(record)}")
     _write(out, f"  {_plural(len(preview.trace_turn_ids), 'turn trace')}")
+    if preview.observation_ids:
+        _write(out, f"  {_plural(len(preview.observation_ids), 'observation')} from those turns")
     if removed:
         names = ", ".join(entity_line(e) for e in removed)
         count = _plural(len(removed), "entity", "entities")
-        _write(out, f"  {count} left with no statements: {names}")
+        _write(out, f"  {count} left with no statements or observations: {names}")
     if preview.cleared_summary_entity_ids:
         count = _plural(len(preview.cleared_summary_entity_ids), "entity", "entities")
         _write(out, f"  the summaries of {count} (rewritten later)")
@@ -631,6 +642,7 @@ async def forget(
         f" {_plural(len(result.episode_ids), 'episode')},"
         f" {_plural(len(result.trace_turn_ids), 'trace')},"
         f" {_plural(len(result.entity_ids), 'entity', 'entities')},"
+        f" {_plural(len(result.observation_ids), 'observation')},"
         f" {_plural(result.profile_versions_deleted, 'profile version')}."
         " A profile rewrite is queued (next chat, or `lucy memory work`).",
     )
@@ -712,7 +724,8 @@ async def rebuild(app: LucyApp, out: TextIO, *, confirm: Confirm) -> int:
     _write(
         out,
         f"This deletes all {stats.statements_current + stats.statements_invalidated}"
-        f" statements, {stats.entities - 1} entities (the user entity is reset) and"
+        f" statements, {stats.entities - 1} entities (the user entity is reset),"
+        f" {_plural(stats.observations, 'observation')} and"
         f" {_plural(stats.profile_versions, 'profile version')}, then re-extracts all"
         f" {stats.episodes} episodes with the current models. Episodes and traces are kept."
         " Corrections made with `lucy memory correct` are in the episode log and are"
@@ -725,8 +738,9 @@ async def rebuild(app: LucyApp, out: TextIO, *, confirm: Confirm) -> int:
     await request_extraction(jobs)
     _write(
         out,
-        f"Cleared {_plural(result.statements_deleted, 'statement')} and"
-        f" {_plural(result.entities_deleted, 'entity', 'entities')};"
+        f"Cleared {_plural(result.statements_deleted, 'statement')},"
+        f" {_plural(result.entities_deleted, 'entity', 'entities')} and"
+        f" {_plural(result.observations_deleted, 'observation')};"
         f" {_plural(result.episodes_reset, 'episode')} will be re-extracted."
         " Run `lucy memory work --maintenance` (or chat) to rebuild; --maintenance"
         " also rewrites the profile and summaries at the end.",

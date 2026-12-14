@@ -43,6 +43,15 @@ class Origin(StrEnum):
     INFERRED = "inferred"
 
 
+class ObservationType(StrEnum):
+    """What an observation records happened in a turn (ADR 0030)."""
+
+    ASKED_ABOUT = "asked_about"
+    MENTIONED = "mentioned"
+    REQUEST = "request"
+    REACTION = "reaction"
+
+
 class _Model(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -54,7 +63,9 @@ def _utc(value: datetime | None) -> datetime | None:
 class Entity(_Model):
     """Anything statements can be about: a person, place, project, decision, topic...
 
-    `type` is free text (e.g. "person", "place", "decision"). `aliases` never
+    `type` is free text (e.g. "person", "place", "decision", "topic"). A topic
+    entity may have no statements at all: observations about it are its link
+    to the user (ADR 0030), and they keep it in use. `aliases` never
     contain `name` (compared case-insensitively). `merged_into` is set when the
     entity was merged into another; such an entity has no statements of its own
     and resolves to the surviving entity in every lookup.
@@ -155,6 +166,68 @@ class Statement(_Model):
         return self.invalid_at is None or self.invalid_at > at
 
 
+class NewObservation(_Model):
+    """Input for recording an observation (`SQLiteGraphStore.add_observations`).
+
+    `topic_id` is the entity it is about (often of type "topic"), or None (a
+    reaction such as "asked for a shorter answer"). `note` is one short
+    sentence saying what happened. `observed_at` is the time of the turn, not
+    of processing; `conversation_start` is the time of the first turn of the
+    conversation it belongs to, which identifies that conversation.
+    """
+
+    type: ObservationType
+    topic_id: int | None = None
+    note: str = Field(min_length=1)
+    turn_id: str = Field(min_length=1)
+    observed_at: AwareDatetime
+    conversation_start: AwareDatetime
+
+    @field_validator("observed_at", "conversation_start")
+    @classmethod
+    def _to_utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @field_validator("note", "turn_id")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.conversation_start > self.observed_at:
+            raise ValueError("conversation_start is after observed_at")
+        return self
+
+
+class Observation(_Model):
+    """A note that something happened in a turn; evidence to count, not a belief.
+
+    Never retrieved into a chat prompt (ADR 0030). `sources` are the ids of
+    the episodes it came from, ascending; `recorded_at` is when it was stored.
+    """
+
+    id: int
+    type: ObservationType
+    topic_id: int | None = None
+    note: str
+    turn_id: str
+    observed_at: AwareDatetime
+    conversation_start: AwareDatetime
+    recorded_at: AwareDatetime
+    sources: list[int] = Field(default_factory=list)
+
+
+class ObservationCount(_Model):
+    """How many observations matched, in how many turns and conversations."""
+
+    observations: int = 0
+    turns: int = 0
+    conversations: int = 0
+
+
 class ScoredStatement(_Model):
     """A search hit. `score` is cosine similarity (vector search) or -bm25 (keyword)."""
 
@@ -201,6 +274,8 @@ class ForgetResult(_Model):
       whose `superseded_by` now points at the deleted one's surviving successor.
     - `profile_versions_deleted`: profile versions created since the earliest
       deleted statement was recorded; the profile should be regenerated.
+    - `observation_ids`: observations deleted because one of their source
+      episodes was deleted.
     """
 
     statement_ids: list[int] = Field(default_factory=list)
@@ -211,6 +286,7 @@ class ForgetResult(_Model):
     reopened_statement_ids: list[int] = Field(default_factory=list)
     repointed_statement_ids: list[int] = Field(default_factory=list)
     profile_versions_deleted: int = 0
+    observation_ids: list[int] = Field(default_factory=list)
 
 
 class VectorStatus(_Model):
@@ -229,6 +305,7 @@ class ResetResult(_Model):
     entities_deleted: int
     profile_versions_deleted: int
     episodes_reset: int
+    observations_deleted: int = 0
 
 
 class GraphStats(_Model):
@@ -241,6 +318,7 @@ class GraphStats(_Model):
       ones per kind (kinds with none are absent).
     - `entities`: surviving entities (the user included); `entities_merged`:
       entities merged into another.
+    - `observations`: every stored observation.
     """
 
     episodes: int
@@ -251,3 +329,4 @@ class GraphStats(_Model):
     entities: int
     entities_merged: int
     profile_versions: int
+    observations: int = 0

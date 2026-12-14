@@ -2,6 +2,14 @@
 
 Dated notes on what was built, what failed and what changed. Newest first.
 
+## 2026-12-14: learning stage 2, conversations and observations (ADR 0030)
+
+- `[learning] conversation_gap_minutes` (default 5): a conversation is a run of turns in a session, each starting less than the gap after the previous one ended. Its turns are extracted only once it has gone quiet (`lucy.memory.conversations`). The app requests extraction the gap (plus a second) after each turn, pushed back by a newer turn; startup, `lucy memory work` and `rebuild` request it at once; a job that finds only open conversations comes back when the oldest closes. A gap of 0 is the old behaviour, one turn at a time and no observations; the eval harnesses use it.
+- The observation pass (`lucy.memory.observing`, prompt `observations`): one call per closed conversation, in chunks of up to 10 user turns, before the turns' statement extraction, which is unchanged. Interruptions become `reaction` observations in code. Topics resolve to entities whatever their type on the name step ("Nvidia" as a topic lands on the organisation). A broader topic is linked once by an inferred `part_of` statement. A retried pass replaces a turn's observations rather than adding to them. `lucy memory about` shows an entity's observation count; the replay reports observations by type and the top topics.
+- First live smoke (40 turns of the real log): the model returned an empty list for a whole 10-turn chunk that began with small talk, though it held three questions on one subject, and for a 5-turn one. Asking for an entry per turn, each with its notes, fixed both; the second smoke gave 30 observations (19 asked_about, 6 request, 3 reaction, 2 mentioned), none dropped, 0 failures, about 5 s per conversation pass.
+- What is still weak: questions about the user themselves or about Lucy's abilities get topics such as "user identity" or "internet"; a company's chief executive became a topic of its own beside the company (linked to it by `part_of`); one request ("look up the internet") got a topic. The same company asked about in two conversations did land on one entity.
+- `checks/extract_eval` A and B with `gemma4:12b-mlx`: 45 of 46 found, 5 spurious, 24 of 24 nothing turns clean, no failed end-state checks, the same as before.
+
 ## 2026-12-14: learning stage 1, part one (ADR 0030)
 
 - `--no-learn` on `lucy chat`, `voice` and `listen`: each user turn gets a `NotLearned` record (a new record event, like `TurnWith`; no schema migration) before its message. Extraction skips the turn as it skips a guest's, and reflection leaves its messages out of both its parts. Memory is still read; the banner says learning is off for the session. The record is in the log, so a rebuild skips the turn again.

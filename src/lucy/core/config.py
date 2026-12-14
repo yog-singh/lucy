@@ -142,6 +142,11 @@ class LearningSettings(BaseModel):
     """How often decay, entity summaries, duplicate merging and the profile rewrite run."""
     extract_max_turns: int = Field(default=4, ge=1)
     """Turns one extraction job processes before handing over to a follow-up job."""
+    conversation_gap_minutes: float = Field(default=5, ge=0)
+    """A conversation ends when no turn starts within this many minutes of the last
+    one ending (ADR 0030). Its turns are learned from only once it has ended, and
+    each ended conversation gets one observation pass. 0: every ended turn is
+    learned from at once, one turn at a time, with no observations."""
     decay_grace_days: float | None = Field(default=None, ge=0)
     """Days an inferred statement keeps its confidence after it was last observed.
     None: the memory module's default (`lucy.memory.decay.DecayPolicy`)."""

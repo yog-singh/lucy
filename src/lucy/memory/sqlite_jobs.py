@@ -242,6 +242,20 @@ class SQLiteJobStore:
         )
         return changed > 0
 
+    async def advance(self, job_id: int, run_after: datetime | None = None) -> bool:
+        """Move a PENDING job's `run_after` earlier to `run_after` (default now; never later).
+
+        Returns whether it changed. Not part of the port: used to run a delayed
+        extraction request at once (`request_extraction`).
+        """
+        run_after = run_after or self._clock()
+        _, changed = await self._run(
+            "UPDATE jobs SET run_after = ?, updated_at = ?"
+            " WHERE id = ? AND status = 'pending' AND run_after > ?",
+            (_ts(run_after), _ts(self._clock()), job_id, _ts(run_after)),
+        )
+        return changed > 0
+
     async def requeue_unhandled(self, kinds: Collection[str]) -> list[Job]:
         """Put back jobs of `kinds` that failed for good only because no handler was
         registered for their kind (the runner's "no handler registered for job kind"
