@@ -46,6 +46,15 @@ DEFAULT_SESSION: Final = "cli"
 QUIT_KEYS: Final = frozenset({"q", "quit", "/quit", "/exit"})
 
 
+def add_no_learn(parser: argparse.ArgumentParser) -> None:
+    """The `--no-learn` flag of `lucy chat`, `voice` and `listen` (ADR 0030)."""
+    parser.add_argument(
+        "--no-learn",
+        action="store_true",
+        help="log the conversation and use memory, but learn nothing from it (e.g. a test)",
+    )
+
+
 def add_parser(commands: Any, common: argparse.ArgumentParser) -> None:
     """Register the `voice` subcommand on the `lucy` parser's subcommands."""
     voice = commands.add_parser(
@@ -62,6 +71,7 @@ def add_parser(commands: Any, common: argparse.ArgumentParser) -> None:
         default=DEFAULT_SESSION,
         help=f"conversation to continue or start (default: {DEFAULT_SESSION!r}, as in chat)",
     )
+    add_no_learn(voice)
     voice.add_argument(
         "--list-devices", action="store_true", help="list microphones and speakers, then exit"
     )
@@ -108,6 +118,7 @@ def add_listen_parser(commands: Any, common: argparse.ArgumentParser) -> None:
         default=DEFAULT_SESSION,
         help=f"conversation to continue or start (default: {DEFAULT_SESSION!r}, as in chat)",
     )
+    add_no_learn(listen)
     listen.add_argument(
         "--download-models",
         action="store_true",
@@ -353,7 +364,9 @@ async def run_voice(
         return 2
     vad = (make_vad or SileroVAD)()
     code = 0
-    async with LucyApp(settings, registry=registry, speech=True) as app:
+    async with LucyApp(
+        settings, registry=registry, speech=True, learn=not getattr(args, "no_learn", False)
+    ) as app:
         try:
             if isinstance(io, SoundDeviceIO):
                 await io.start()
@@ -593,7 +606,9 @@ async def run_listen(
     async def make_session(session_io: AudioIO, session_ui: Any) -> VoiceSession:
         nonlocal app, reminders
         await _stop_early(rouser, early)
-        app = LucyApp(settings, registry=registry, speech=True)
+        app = LucyApp(
+            settings, registry=registry, speech=True, learn=not getattr(args, "no_learn", False)
+        )
         await app.start()
         if isinstance(io, SoundDeviceIO):
             app.set_speaker_switch(io)  # the set_speaker tool switches its speaker

@@ -26,8 +26,9 @@ A guest's turn (ADR 0027: its `TurnWith` record says "guest") is never extracted
 it is marked extracted at once, without a model call, so it is not retried, and
 its episodes are left out of the earlier conversation shown for other turns.
 Nothing a guest said, and nothing Lucy answered them, becomes a statement; the
-entity summaries, reflection and the profile read only statements, so nothing of
-a guest's turn reaches them either.
+entity summaries and the profile read only statements, so nothing of a guest's
+turn reaches them either. A turn of a `--no-learn` session (ADR 0030: it has a
+`NotLearned` record) is skipped in the same way.
 
 Statements come only from what the user said: the source episodes of every
 statement are the turn's user-message episodes. Lucy's replies and tool
@@ -35,6 +36,11 @@ results are shown for understanding only.
 
 Rules enforced in code, whatever the model says:
 
+- The guard against transcribed requests (`request_guard`, ADR 0030): a
+  candidate that is a question, a word-for-word copy of the user's request, a
+  copy of Lucy's reply or a narration of the conversation is rejected before
+  anything else is checked. Rejections are in `TurnReport.dropped` with
+  `guard=True` (`TurnReport.guarded` counts them) and logged like other drops.
 - Extraction never infers. Candidates with origin "inferred" are dropped:
   a habit or preference concluded from one turn ("prefers vegetarian food"
   after one lasagne) is a guess, and repeated choices are reflection's job.
@@ -87,7 +93,14 @@ from typing import Any, Final, Literal
 
 from pydantic import BaseModel
 
-from lucy.core.events import AssistantMessage, ToolFinished, TurnEnded, TurnWith, UserMessage
+from lucy.core.events import (
+    AssistantMessage,
+    NotLearned,
+    ToolFinished,
+    TurnEnded,
+    TurnWith,
+    UserMessage,
+)
 from lucy.core.gateway import GatewayError, LLMGateway, Preempted, Priority
 from lucy.core.jobs import Handler, Job, JobStore, utc_now
 from lucy.core.types import Message, Role
@@ -104,6 +117,7 @@ from lucy.memory.models import (
 from lucy.memory.policy import MemoryPolicy
 from lucy.memory.ports import GraphStore
 from lucy.memory.reconcile import Outcome, Reconciler, ReconcileResult
+from lucy.memory.request_guard import transcribed_request
 from lucy.memory.resolution import EntityResolver
 from lucy.prompts import load_prompt
 
@@ -199,6 +213,8 @@ class Dropped:
 
     candidate: ExtractedStatement
     reason: str
+    guard: bool = False
+    """Rejected by the guard against transcribed requests (`request_guard`)."""
 
 
 @dataclass
@@ -221,6 +237,11 @@ class TurnReport:
     user or to anything already known (logged; see the module docstring)."""
     rewritten: int = 0
     """Stored texts reworded from "The user" to the user's name."""
+
+    @property
+    def guarded(self) -> int:
+        """Candidates rejected by the guard against transcribed requests."""
+        return sum(d.guard for d in self.dropped)
 
 
 @dataclass
@@ -486,8 +507,8 @@ class Extractor:
             for entity in known:
                 also = f"; also called {', '.join(entity.aliases)}" if entity.aliases else ""
                 lines.append(f"- {entity.name} ({entity.type}{also})")
-        guests = await self.guest_turns(r.event.turn_id for r in before)
-        before = [r for r in before if r.event.turn_id not in guests]
+        unlearned = await self.unlearned_turns(r.event.turn_id for r in before)
+        before = [r for r in before if r.event.turn_id not in unlearned]
         rendered_before = [line for r in before if (line := render_episode(r))]
         if rendered_before:
             lines += ["", "Earlier conversation (context only):", *rendered_before]
@@ -504,9 +525,11 @@ class Extractor:
         ids = [r.id for r in episodes]
         sources = [r.id for r in episodes if isinstance(r.event, UserMessage)]
         report = TurnReport(key=turn_key(episodes), episode_ids=ids, source_ids=sources)
-        if await self.guest_turns(r.event.turn_id for r in episodes):
-            # Nothing is learned from a guest's turn (ADR 0027); marked so it is done.
-            report.skipped = "a guest's turn"
+        unlearned = await self.unlearned_turns(r.event.turn_id for r in episodes)
+        if unlearned:
+            # Nothing is learned from a guest's turn (ADR 0027) or a `--no-learn` one
+            # (ADR 0030); marked so it is done.
+            report.skipped = next(iter(unlearned.values()))
             await self._graph.mark_extracted(ids)
             return report
         if not sources:
@@ -529,8 +552,23 @@ class Extractor:
         user = await self._graph.user_entity()
         user_name = None if user.name == DEFAULT_USER_NAME else user.name
 
+        said = [r.event.text for r in episodes if isinstance(r.event, UserMessage)]
+        replies = [
+            r.event.text for r in episodes if isinstance(r.event, AssistantMessage) and r.event.text
+        ]
         stored: list[NewStatement] = []
         for candidate in order_candidates(extraction.statements):
+            # Code overrides the model (ADR 0030): what was said is not a belief.
+            guarded = transcribed_request(
+                _clean(candidate.text),
+                user_messages=said,
+                replies=replies,
+                user_names=user.names if user_name else (),
+            )
+            if guarded is not None:
+                log.info("rejected candidate %r: %s", candidate.text, guarded)
+                report.dropped.append(Dropped(candidate, guarded, guard=True))
+                continue
             reason = check_candidate(candidate, today=today, max_text_chars=self.max_text_chars)
             if reason is None:
                 reason = repeats_new_state(candidate, extraction.statements)
@@ -570,14 +608,17 @@ class Extractor:
         await self._graph.mark_extracted(ids)
         return report
 
-    async def guest_turns(self, turn_ids: Iterable[str | None]) -> set[str]:
-        """Which of `turn_ids` were a guest's turns, by their `TurnWith` records."""
-        guests: set[str] = set()
+    async def unlearned_turns(self, turn_ids: Iterable[str | None]) -> dict[str, str]:
+        """Which of `turn_ids` nothing is learned from, with why: a guest's turn (by
+        its `TurnWith` record, ADR 0027) or a `--no-learn` one (`NotLearned`, ADR 0030)."""
+        unlearned: dict[str, str] = {}
         for turn_id in {t for t in turn_ids if t is not None}:
-            records = await self._graph.turn_episodes(turn_id, types=("turn_with",))
+            records = await self._graph.turn_episodes(turn_id, types=("turn_with", "not_learned"))
             if any(isinstance(r.event, TurnWith) and r.event.role == "guest" for r in records):
-                guests.add(turn_id)
-        return guests
+                unlearned[turn_id] = "a guest's turn"
+            elif any(isinstance(r.event, NotLearned) for r in records):
+                unlearned[turn_id] = "learning off for the session (--no-learn)"
+        return unlearned
 
     async def skip_turn(self, episodes: Sequence[EpisodeRecord], reason: str) -> TurnReport:
         """Mark a turn extracted without extracting it (a poison turn)."""

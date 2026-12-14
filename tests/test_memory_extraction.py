@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from lucy.core.events import TimerFired, UserMessage
+from lucy.core.events import NotLearned, TimerFired, UserMessage
 from lucy.core.gateway import LLMGateway
 from lucy.core.types import LLMChunk
 from lucy.memory.extraction import (
@@ -194,6 +194,46 @@ async def test_a_proactive_reminder_turn_is_skipped_without_a_model_call(
     report = await extractor.run(3)
     assert [t.skipped for t in report.turns] == ["no user message"] and llm.calls == []
     assert await unextracted(graph) == [] and await graph.list_statements() == []
+
+
+async def test_a_no_learn_turn_is_skipped_and_hidden_as_context(
+    memory: SQLiteMemoryStore, graph: SQLiteGraphStore, extractor: Extractor, llm: FakeLLM
+) -> None:
+    """ADR 0030: a turn with a `NotLearned` record is skipped as a guest's turn is."""
+    await log(memory, NotLearned(session_id="s1", turn_id="t1", message_id="m", ts=DAY1))
+    await turn(memory, "t1", "testing: my phone number is 98765", "OK.", ts=DAY1)
+    await turn(memory, "t2", "I like tea", "Nice.", ts=DAY1 + timedelta(minutes=1))
+    script(llm, extraction())
+    report = await extractor.run(3)
+    assert [t.skipped for t in report.turns] == ["learning off for the session (--no-learn)", None]
+    assert len(llm.calls) == 1  # only the second turn reached the model
+    assert "98765" not in prompt_of(llm) and "I like tea" in prompt_of(llm)
+    assert await unextracted(graph) == [] and await graph.list_statements() == []
+
+
+async def test_transcribed_requests_are_rejected_and_counted(
+    memory: SQLiteMemoryStore, graph: SQLiteGraphStore, extractor: Extractor, llm: FakeLLM
+) -> None:
+    """ADR 0030: the guard overrides the model; rejections are reported like drops."""
+    await turn(
+        memory, "t1", "Switch to Hindi. I live in Bengaluru.", "Sure, I can switch.", ts=DAY1
+    )
+    script(
+        llm,
+        extraction(
+            cand("Can you speak in Hindi?", kind="preference"),
+            cand("Switch to Hindi.", kind="instruction"),
+            cand("The user lives in Bengaluru", entity=("Bengaluru", "place")),
+        ),
+        decision("add"),
+    )
+    report = (await extractor.run(1)).turns[0]
+    assert report.guarded == 2
+    assert [(d.candidate.text, d.guard) for d in report.dropped] == [
+        ("Can you speak in Hindi?", True),
+        ("Switch to Hindi.", True),
+    ]
+    assert [s.text for s in await graph.list_statements()] == ["The user lives in Bengaluru"]
 
 
 async def test_the_running_turn_waits_until_it_ends(

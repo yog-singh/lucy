@@ -288,6 +288,23 @@ class TurnWith(Event):
     message_id: str
 
 
+class NotLearned(Event):
+    """Nothing is to be learned from the turn whose `UserMessage` follows (`--no-learn`,
+    ADR 0030 section 9).
+
+    Written by the orchestrator at the start of every user turn of a session started
+    with `--no-learn`, before the turn's `UserMessage` (after any `ToolsConfigured`
+    and `TurnWith`), with the same `turn_id`; `message_id` is that message's id. A
+    record like `TurnWith`: persisted, never published on the bus, never a message.
+    Extraction skips the turn as it skips a guest's, and reflection leaves its
+    messages out. Being in the log, the mark survives `lucy memory rebuild`. Its `ts`
+    is its message's, so a query by time finds the two together.
+    """
+
+    type: Literal["not_learned"] = "not_learned"
+    message_id: str
+
+
 # --- Transient ----------------------------------------------------------------
 
 
@@ -324,7 +341,7 @@ OUTBOUND_EVENTS: tuple[type[Event], ...] = (
     ConfirmationResolved,
     TurnEnded,
 )
-RECORD_EVENTS: tuple[type[Event], ...] = (ToolsConfigured, TurnWith)
+RECORD_EVENTS: tuple[type[Event], ...] = (ToolsConfigured, TurnWith, NotLearned)
 """Persisted bookkeeping: never published, never part of the conversation."""
 
 AnyEvent = Annotated[
@@ -342,7 +359,8 @@ AnyEvent = Annotated[
     | ConfirmationResolved
     | TurnEnded
     | ToolsConfigured
-    | TurnWith,
+    | TurnWith
+    | NotLearned,
     Field(discriminator="type"),
 ]
 """Any concrete event, discriminated by its `type` field."""

@@ -356,7 +356,12 @@ def _jobs(n: int) -> str:
 
 
 def memory_banner(app: LucyApp) -> str:
-    """One line saying whether Lucy's memory is active."""
+    """One line saying whether Lucy's memory is active, and whether it learns."""
+    if app.learning_active and not app.learn:
+        return (
+            "Memory: active, learning off for this session (--no-learn). Lucy uses what she"
+            " already knows; nothing said here is learned."
+        )
     if app.learning_active:
         return (
             "Memory: active. Lucy learns from the conversation in the background and"
@@ -576,6 +581,7 @@ def _parser() -> argparse.ArgumentParser:
         default=DEFAULT_SESSION,
         help=f"conversation to continue or start (default: {DEFAULT_SESSION!r})",
     )
+    voice_cli.add_no_learn(chat)
     voice_cli.add_parser(commands, common)
     voice_cli.add_listen_parser(commands, common)
     speakers_cli.add_parser(commands, common)
@@ -679,7 +685,7 @@ def _load_settings(config: Path | None) -> Settings:
     return load_settings(config if config is not None else DEFAULT_CONFIG)
 
 
-async def _chat(settings: Settings, session_id: str) -> int:
+async def _chat(settings: Settings, session_id: str, *, learn: bool = True) -> int:
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     read_line: ReadLine
     print_above: PrintAbove | None = None
@@ -691,7 +697,7 @@ async def _chat(settings: Settings, session_id: str) -> int:
         reader.start()
         read_line = reader.readline
     loop = asyncio.get_running_loop()
-    async with LucyApp(settings) as app:
+    async with LucyApp(settings, learn=learn) as app:
         chat = ChatLoop(
             app,
             session_id,
@@ -851,7 +857,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(voice_cli.run_voice(settings, args, out=sys.stdout, err=sys.stderr))
         if args.command == "listen":
             return asyncio.run(voice_cli.run_listen(settings, args, out=sys.stdout, err=sys.stderr))
-        return asyncio.run(_chat(settings, args.session))
+        return asyncio.run(_chat(settings, args.session, learn=not args.no_learn))
     except KeyboardInterrupt:  # Ctrl-C while starting or stopping
         print(file=sys.stderr)
         return 130

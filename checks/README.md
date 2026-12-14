@@ -199,6 +199,25 @@ uv run python checks/extract_eval/extract_eval.py --scenarios A --turns 3   # sm
 
 Baselines: 2026-11-12, `gemma4:12b-mlx` found 24 to 25 of 25 expected statements in A (`qwen3.5:2b-mlx`: 17 to 20); after the reconciler fix, 25/25 and 21/21, with one nothing turn lost in one of two runs.
 
+## learning_replay
+
+Replays the user's real conversation log through the learning pipeline and scores it against a gold set the user labels by hand (ADR 0030, section 9). `extract_eval` measures invented turns; this measures the real ones. Every prompt or model change to learning should be replayed and compared.
+
+```
+uv run python checks/learning_replay/learning_replay.py sample                  # writes gold.toml to label
+uv run python checks/learning_replay/learning_replay.py replay --label NAME     # whole log, config lucy.toml
+uv run python checks/learning_replay/learning_replay.py replay --limit 15 --label smoke   # smoke run
+uv run python checks/learning_replay/learning_replay.py compare data/checks/learning_replay/A/report.json data/checks/learning_replay/B/report.json
+```
+
+- `sample` only reads `data/lucy.db` (a read-only SQLite connection) and writes `data/checks/learning_replay/gold.toml`: `--count` (default 50) of the owner's turns, spread over the whole log (one drawn from each of `--count` equal slices, fixed seed, so a re-run gives the same turns). Guests' turns and empty messages are left out. Each turn shows its time, the message before it and Lucy's reply as comments. The comment block at the top of the file explains the fields to fill in: `test` (the user was testing Lucy; removed before learning), `nothing` (nothing should be learned; anything stored counts as spurious) and `expect`, a list of keywords per thing that should be learned, matched against stored statement texts as in `lucy.evals.matching` (`"sister Pune"`, or `{ words = [...], any = [...], kind = "fact" }`). Turns left at the defaults are not scored. It refuses to overwrite an existing gold file without `--force`.
+- `replay` copies the database to `data/checks/learning_replay/LABEL/lucy.db` (the SQLite backup API through a read-only connection), deletes the episodes of the turns labelled `test` from the copy, clears the derived graph with the same `reset_graph` that `lucy memory rebuild` uses, and extracts every turn, oldest first, with the project's `Extractor` and `Reconciler` wired as the app's extraction job wires them. A turn that fails is skipped as the job would; an unreachable model server stops the run. The default config is `lucy.toml` (not `lucy.example.toml`), and only its `extraction` role and `[embedder]` are used; the replay refuses a hosted model for learning roles unless `--allow-hosted` is given. Profile, summaries, merges and reflection are not run unless `--maintenance` is given (it runs `lucy memory work --maintenance` on the copy, needs a local `summary` role too and cannot be combined with `--limit`). "Today" for extraction is the wall clock, as in a rebuild; `--turn-clock` gives each turn its own time instead, as when Lucy learned live.
+- Report, printed and written to `LABEL/report.json`: user turns, turns extracted and skipped, seconds per turn (mean, median, max), statements by kind and origin, entities by type, candidates dropped, the statements stored per turn and, with labels, each labelled turn's expected items found or missed among the statements sourced from that turn, what was stored from `nothing` turns, and `TOTALS`: `expected`, `matched`, `missed`, `kind_wrong`, `extra` (unexpected statements from labelled turns), `nothing_ok` of `nothing_turns`, `spurious` (statements from `nothing` turns) and `not_replayed` (labelled turns beyond `--limit`). The printed report and the JSON contain personal text; both stay on this machine, under `data/`, which git ignores.
+- `compare A.json B.json` prints two runs' counts and totals side by side.
+- Options: `--db` (the log to read, default `data/lucy.db`), `--gold PATH` (default `OUT/gold.toml`; not inside the run's own directory, which each replay replaces), `--out`.
+- Takes about 3 to 6 s a turn with `gemma4:12b-mlx` (the `extract_eval` rate), so a full replay of about 500 turns is roughly half an hour to an hour; a `--limit 15` smoke run, a minute or two.
+- Unit tests for the gold file, sampling and scoring: `tests/test_check_learning_replay.py`.
+
 ## voice_e2e
 
 Ten synthesised user turns (macOS `say` and Ollama `phonon` voices, listed with their text in `inputs/turns.json`) played through `lucy voice` in file mode with the real speech and chat models. Nothing is played aloud and the microphone is not opened: input comes from the WAV files and Lucy's speech is written to a WAV file.

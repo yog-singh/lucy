@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from lucy.core.events import AssistantMessage, UserMessage
+from lucy.core.events import AssistantMessage, NotLearned, UserMessage
 from lucy.core.gateway import LLMGateway, Preempted
 from lucy.core.jobs import Job, JobRunner, JobStatus
 from lucy.core.types import LLMChunk
@@ -282,6 +282,31 @@ async def test_run_condition_needs_enough_new_messages(
     await graph.reset_graph()
     script(llm, patterns())
     assert (await reflector.infer_patterns()).skipped is None and len(llm.calls) == 2
+
+
+async def test_no_learn_turns_are_left_out_of_both_parts(
+    graph: SQLiteGraphStore, memory: SQLiteMemoryStore, reflector: Reflector, llm: FakeLLM
+) -> None:
+    """A `--no-learn` turn's messages (a `NotLearned` record, ADR 0030) are never
+    shown to reflection, so they cannot be cited as evidence."""
+    await add_goal(graph, memory, "run a half marathon", MONDAY)
+    await chatter(memory, 10, MONDAY + DAY)
+    hidden = UserMessage(
+        text="testing: I finished the half marathon",
+        session_id="s1",
+        turn_id="nl",
+        ts=MONDAY + 12 * DAY,
+    )
+    record = NotLearned(session_id="s1", turn_id="nl", message_id=hidden.id, ts=hidden.ts)
+    await log(memory, record)
+    await log(memory, hidden)
+    script(llm, patterns())
+    result = await reflector.infer_patterns()
+    assert result.window_messages == 11  # the goal's message and the chatter
+    assert "testing:" not in prompt_of(llm)
+    script(llm, progress([goal_review(1, "open", [])]))
+    await reflector.review_progress()
+    assert "testing:" not in prompt_of(llm, 1) and "question number" in prompt_of(llm, 1)
 
 
 async def test_window_numbering_weekdays_and_known_patterns_are_shown(

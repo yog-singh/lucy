@@ -2,6 +2,13 @@
 
 Dated notes on what was built, what failed and what changed. Newest first.
 
+## 2026-12-14: learning stage 1, part one (ADR 0030)
+
+- `--no-learn` on `lucy chat`, `voice` and `listen`: each user turn gets a `NotLearned` record (a new record event, like `TurnWith`; no schema migration) before its message. Extraction skips the turn as it skips a guest's, and reflection leaves its messages out of both its parts. Memory is still read; the banner says learning is off for the session. The record is in the log, so a rebuild skips the turn again.
+- A code guard against transcribed requests (`lucy.memory.request_guard`) rejects a candidate that is a question, a near copy of the user's question or command, a first or second person copy of Lucy's reply, or a narration of the conversation ("Yogesh asks...", "Yogesh says I'm..."). All nine junk statements found in the graph on 2026-12-14 are test cases, beside counter-examples that must pass. Rejections are listed with the dropped candidates (`TurnReport.guarded` counts them).
+- `extraction` and `summary` are back on `gemma4:12b-mlx` in the local config; chat stays on Claude. With chat hosted, residency is off (it follows the chat adapter), so nothing in Lucy unloads the local model between extractions.
+- Tests with fakes only; no live model run.
+
 ## 2026-11-24: a personal wake phrase (ADR 0028)
 
 - `lucy wakeword record` (takes of "hey lucy", rejected when silent, clipped or cut off; `--negative` for everyday audio), `train` and `test`. The trained phrase model is a numpy head (`NumpyHead`, `.npz`) on openWakeWord's frozen embeddings; `OpenWakeWordDetector` loads it when `[wake] model` ends in `.npz`. No new dependency.

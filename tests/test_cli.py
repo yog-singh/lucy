@@ -554,7 +554,8 @@ def test_chat_session_option_picks_the_conversation(
     assert cli.DEFAULT_SESSION == voice_cli.DEFAULT_SESSION == "cli"
     seen: list[str] = []
 
-    async def fake_chat(settings: object, session_id: str) -> int:
+    async def fake_chat(settings: object, session_id: str, *, learn: bool = True) -> int:
+        assert learn
         seen.append(session_id)
         return 0
 
@@ -563,3 +564,22 @@ def test_chat_session_option_picks_the_conversation(
     assert cli.main(argv) == 0
     assert seen == [expected]
     assert cli._parser().parse_args(["voice", *argv[1:]]).session == expected
+
+
+def test_no_learn_reaches_chat_and_is_accepted_by_voice_and_listen(
+    monkeypatch: pytest.MonkeyPatch, restore_logging: None
+) -> None:
+    learned: list[bool] = []
+
+    async def fake_chat(settings: object, session_id: str, *, learn: bool = True) -> int:
+        learned.append(learn)
+        return 0
+
+    monkeypatch.setattr(cli, "_load_settings", lambda config: object())
+    monkeypatch.setattr(cli, "_chat", fake_chat)
+    assert cli.main(["chat", "--no-learn"]) == 0
+    assert cli.main(["chat"]) == 0
+    assert learned == [False, True]
+    for command in ("voice", "listen"):
+        assert cli._parser().parse_args([command, "--no-learn"]).no_learn
+        assert not cli._parser().parse_args([command]).no_learn

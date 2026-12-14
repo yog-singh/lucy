@@ -48,15 +48,15 @@ summary    = { adapter = "ollama", model = "gemma4:12b-mlx", context_window = 32
 # once Lucy is idle after a look, and the chat model is re-warmed as usual.
 # vision     = { adapter = "ollama", model = "lfm3-vl", context_window = 8192, extra = { reasoning_effort = "none", max_tokens = 300 } }
 #
-# Alternative: hosted roles on Anthropic's API (ADR 0029). Replace the chat,
-# chat_deep, extraction and summary lines above with the three below; keep
-# `vision` on Ollama, so camera frames never leave this machine. The embedder,
-# speech recognition and speech synthesis stay local, so Ollama keeps running
-# (without the 8 GB chat model).
+# Alternative: hosted chat on Anthropic's API (ADR 0029). Replace the chat and
+# chat_deep lines above with the two below. Keep `extraction` and `summary` on
+# Ollama, so learning stays on this machine (ADR 0030), and `vision`, so camera
+# frames never leave it. The embedder, speech recognition and speech synthesis
+# stay local too, so Ollama keeps running, with gemma4:12b-mlx for learning.
 # What leaves this machine: each turn's conversation, the profile, the memories
 # retrieved for it and every tool result (calendar, reminders, email, MCP
-# servers) go to Anthropic, and so does the text sent for memory extraction and
-# summaries. The private-data guard (ADR 0022) covers tools, not the model.
+# servers) go to Anthropic. The private-data guard (ADR 0022) covers tools, not
+# the model.
 # Without a network connection these roles do not answer.
 # Credentials are not kept in this file: the SDK reads ANTHROPIC_API_KEY or a
 # profile from `ant auth login` (`brew install anthropics/tap/ant`).
@@ -77,8 +77,7 @@ summary    = { adapter = "ollama", model = "gemma4:12b-mlx", context_window = 32
 # Price: $2 per million input tokens, $10 per million output tokens, $0.10 per
 # million cached input tokens read.
 # chat       = { adapter = "anthropic", model = "claude-sonnet-5-5", effort = "low", max_tokens = 4096 }
-# extraction = { adapter = "anthropic", model = "claude-sonnet-5-5", effort = "low", max_tokens = 8192 }
-# summary    = { adapter = "anthropic", model = "claude-sonnet-5-5", effort = "low", max_tokens = 4096 }
+# chat_deep  = { adapter = "anthropic", model = "claude-sonnet-5-5", effort = "low", max_tokens = 4096 }
 
 [stt]
 # Speech recognition for `lucy voice` (only loaded by it). Parakeet runs in
