@@ -441,6 +441,10 @@ class LucyApp:
     `build_tool_providers`, none yet); they are started during `start`, their
     tools offered after the built-in ones, and they are closed on `stop`.
 
+    `learn=False` (`--no-learn`, ADR 0030) marks every user turn of the app's sessions
+    `NotLearned` in the episode log: memory is read as usual, but extraction and
+    reflection learn nothing from those turns.
+
     `speech=True` (for `lucy voice`) also builds the `[stt]` and `[tts]`
     adapters and warms them up during `start` (loading the speech recogniser,
     asking the TTS for a word), and closes them on `stop`; they are then
@@ -466,8 +470,10 @@ class LucyApp:
         tool_builder: Callable[[Settings], Sequence[Tool]] | None = None,
         provider_builder: Callable[[Settings], Sequence[ToolProvider]] | None = None,
         speech: bool = False,
+        learn: bool = True,
     ) -> None:
         self.settings = settings
+        self.learn = learn
         self._speech = speech
         self._stt: STT | None = None
         self._tts: TTS | None = None
@@ -773,6 +779,7 @@ class LucyApp:
                 tool_groups=tool_groups(self.settings, self._tools),
                 people=people_policy(self.settings),
                 guest_tools=self.settings.people.guest_tools,
+                learn=self.learn,
             )
             self._run_task = asyncio.create_task(self._orchestrator.run(), name="lucy-orchestrator")
             self._start_residency(self._orchestrator)

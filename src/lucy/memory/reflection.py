@@ -101,6 +101,10 @@ kept first, then the newest).
 Nothing is invalidated that is not a current goal. No citation, no change.
 Cursors of the reviewed items move to the newest message considered.
 
+Neither part reads the messages of a `--no-learn` turn (ADR 0030: a turn with a
+`NotLearned` record): they are left out of the window before anything is shown or
+cited. A guest's turn (ADR 0027) is not left out here; only extraction skips it.
+
 Both parts are safe to run twice, bounded per run, and let `Preempted`
 propagate untouched; what was written before an interruption stays written.
 """
@@ -117,7 +121,7 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel, Field, create_model
 
 from lucy.core.context import estimate_tokens
-from lucy.core.events import UserMessage
+from lucy.core.events import NotLearned, UserMessage
 from lucy.core.gateway import LLMGateway, Preempted, Priority
 from lucy.core.jobs import Handler, Job, utc_now
 from lucy.core.types import Message, Role
@@ -140,6 +144,10 @@ log = logging.getLogger(__name__)
 
 #: The job kind (and its dedupe key when scheduled).
 REFLECT_JOB: Final = "memory.reflect"
+
+#: How far outside a window `NotLearned` records are looked for. A record carries its
+#: message's time; the margin is only a safety net.
+NOT_LEARNED_MARGIN: Final = timedelta(hours=1)
 
 #: Id of the newest user-message episode seen by the last successful pattern run.
 PATTERNS_CURSOR_KEY: Final = f"{DERIVED_META_PREFIX}reflect.patterns.last_episode"
@@ -609,6 +617,22 @@ class Reflector:
         known.sort(key=lambda s: (s.origin is not Origin.STATED, -s.confidence, s.id))
         return known[: self.policy.max_known_patterns]
 
+    async def _learnable(
+        self, window: Sequence[EpisodeRecord], start: datetime, end: datetime
+    ) -> list[EpisodeRecord]:
+        """The user messages of `window` (episodes between `start` and `end`) that are
+        not in a `--no-learn` turn (a `NotLearned` record, ADR 0030)."""
+        records = await self._graph.episodes_between(
+            start - NOT_LEARNED_MARGIN, end + NOT_LEARNED_MARGIN, types=("not_learned",)
+        )
+        marked = {r.event.turn_id for r in records if isinstance(r.event, NotLearned)}
+        return [
+            r
+            for r in window
+            if isinstance(r.event, UserMessage)
+            and (r.event.turn_id is None or r.event.turn_id not in marked)
+        ]
+
     async def infer_patterns(self) -> PatternResult:
         """Infer habits and preferences from the user's recent messages (module docstring)."""
         policy = self.policy
@@ -623,7 +647,7 @@ class Reflector:
             return result
         now = self._clock()
         window = await self._graph.episodes_between(now - policy.lookback, now)
-        window = [r for r in window if isinstance(r.event, UserMessage)]
+        window = await self._learnable(window, now - policy.lookback, now)
         result.window_messages = len(window)
         if not window:
             result.skipped = "no user messages in the look-back window"
@@ -896,7 +920,7 @@ class Reflector:
             return result
         floor = min(i.cursor for i in items)
         window = await self._graph.episodes_between(now - policy.lookback, now, after_id=floor)
-        window = [r for r in window if isinstance(r.event, UserMessage)]
+        window = await self._learnable(window, now - policy.lookback, now)
         candidates = [i for i in items if any(r.id > i.cursor for r in window)]
         if not candidates:
             result.skipped = "no new user messages about open goals or decisions"

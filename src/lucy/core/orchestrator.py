@@ -30,6 +30,7 @@ from lucy.core.events import (
     ConfirmationResolved,
     Event,
     Interrupt,
+    NotLearned,
     PlaybackInterrupted,
     SentenceReady,
     TextDelta,
@@ -222,6 +223,10 @@ class Orchestrator:
     never executed. A confirmation asked in an owner's turn cannot be answered by a
     guest's: it is ended (`not_owner`), and a yes or no gets a code-said reply.
     `next_turn_prefix` assumes the next turn is with whoever the latest one was.
+
+    With `learn=False` (`--no-learn`, ADR 0030), a `NotLearned` record is logged (not
+    published) before each user message, after any `TurnWith`, so memory learns
+    nothing from the turn. Memory is read as usual.
     """
 
     def __init__(
@@ -242,6 +247,7 @@ class Orchestrator:
         tool_groups: Sequence[ToolGroup] = (),
         people: PresencePolicy | None = None,
         guest_tools: Sequence[str] = (),
+        learn: bool = True,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be at least 1")
@@ -269,6 +275,7 @@ class Orchestrator:
                 raise ValueError(f"duplicate tool name {meta.name!r}")
             self._tools[meta.name] = meta
         self._people = people  # None: `[people]` off, nothing decided or recorded
+        self._learn = learn  # False: each user turn is marked `NotLearned` (ADR 0030)
         self._owner_box = _Toolbox(self._tools, self._tool_specs, self._selector)
         # A guest's tools (ADR 0027, run B): `guest_tools` that are configured, in order.
         allowed = set(guest_tools) & {tool.name for tool in tools}
@@ -471,6 +478,17 @@ class Orchestrator:
             turn.presence = self._people.decide(earlier, message)
             await self._memory.append_episode(
                 turn.presence.record(turn.session_id, turn.turn_id, message.id)
+            )
+        if not self._learn:
+            # `--no-learn` (ADR 0030): marked in the log, so extraction and reflection
+            # skip the turn, also after a rebuild. Never published.
+            await self._memory.append_episode(
+                NotLearned(
+                    session_id=turn.session_id,
+                    turn_id=turn.turn_id,
+                    message_id=message.id,
+                    ts=message.ts,  # its message's time, so a time window finds both
+                )
             )
         await self._memory.append_episode(message.model_copy(update={"turn_id": turn.turn_id}))
 

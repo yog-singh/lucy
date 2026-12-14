@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import sqlite3
 from pathlib import Path
@@ -109,6 +110,40 @@ async def test_learns_in_the_background_and_recalls_in_another_session(tmp_path:
     # The extraction model saw the first turn; the statement's source is its user message.
     assert "I have a dog called Rex." in models.extraction_llm.calls[0][1].content
     assert models.chat_llm.aclose_calls == 1 and models.extraction_llm.aclose_calls == 1
+
+
+async def test_no_learn_logs_marked_turns_that_nothing_learns_from(tmp_path: Path) -> None:
+    """`--no-learn` (ADR 0030): the turn is logged and memory is read, but a
+    `NotLearned` record before its message keeps extraction away, also after a rebuild."""
+    from lucy.clients.cli import memory_banner
+    from lucy.clients.memory_cli import rebuild
+    from lucy.core.events import NotLearned, UserMessage
+    from lucy.memory.extraction import Extractor
+
+    db = tmp_path / "lucy.db"
+    models = Models(chat=[reply("What a good name.")])
+    async with make_app(db, models, learn=False) as app:
+        assert app.learning_active and "learning off for this session" in memory_banner(app)
+        await run_turn(app, "I have a dog called Rex.", session_id="a")
+        await eventually(lambda: idle(app))
+        assert await statements(app) == []
+        assert app.graph is not None
+        assert await app.graph.unextracted_episodes(100) == []
+    assert models.extraction_llm.calls == []
+    async with SQLiteMemoryStore(db) as store:
+        logged = await store.recent_episodes("a", 50)
+    marks = [i for i, e in enumerate(logged) if isinstance(e, NotLearned)]
+    [message] = [i for i, e in enumerate(logged) if isinstance(e, UserMessage)]
+    assert marks == [message - 1] and logged[message - 1].message_id == logged[message].id
+
+    # The mark is in the log, so a rebuild with learning on skips the turn again.
+    again = Models()
+    async with make_app(db, again, background=False) as app:
+        assert app.graph is not None
+        assert await rebuild(app, io.StringIO(), confirm=lambda _: True) == 0
+        report = await Extractor(app.graph, app.gateway).run(5)
+        assert [t.skipped for t in report.turns] == ["learning off for the session (--no-learn)"]
+    assert again.extraction_llm.calls == []
 
 
 async def test_maintenance_is_scheduled_at_start(tmp_path: Path) -> None:

@@ -251,6 +251,8 @@ All LLM roles use `gemma4:12b-mlx` with thinking off; the embedder is `embedding
 - A change of state is stored as the new state ("lives in Porto"), which supersedes the old one. The old statement ends at the date the user gave, or the date of the message, never the processing time.
 - A candidate that is worded as a change ("switched to decaf") gets one dedicated reconcile call: it sees the subject's statements down to a lower similarity (0.76), rewrites the change as the new state in the form of the statement it replaces ("drinks decaf"), and supersedes the old one. A change that only says what ended ("left Brightline") is kept as it is.
 - Giving something up is stored as a fact, and closes the goal and related habits.
+- A guard against transcribed requests runs on every candidate before anything else and overrides the model (ADR 0030). It rejects a text that is a question (ends with "?", ignoring a trailing parenthetical); a near word-for-word copy of one of the user's messages in the turn, or one sentence of it, when that message is a question or a request to Lucy ("Switch to Hindi."), but not a copied declaration ("I live in Bengaluru"); a text in the first or second person whose words are mostly found in order in one of Lucy's replies; and a text that narrates the conversation ("Yogesh asks...", or "Yogesh says I'm..."). A standing instruction in the third person ("Lucy should answer in English") passes. Rejections are logged and listed with the turn's dropped candidates. Rules and test cases are in `src/lucy/memory/request_guard.py`.
+- A turn of a session started with `--no-learn` (`lucy chat`, `voice` or `listen`) is logged as usual with a `NotLearned` record before its message, and memory is still read. Extraction skips such a turn as it skips a guest's: no model call, nothing stored, marked as processed, and left out of the context shown for other turns. The record is in the episode log, so the turn is skipped again after `lucy memory rebuild`.
 - Code guard rails override the model: an inference never supersedes a stated statement; a statement is never superseded by one about a different subject; statements from the same turn are not reconciled against each other; near-identical additions become reinforcements.
 - Confidence: stated starts at 0.9, inferred at 0.4, and each reinforcement moves it a quarter of the way to 1.0.
 
@@ -260,6 +262,7 @@ All LLM roles use `gemma4:12b-mlx` with thinking off; the embedder is `embedding
 - Reads the user's messages over 60 days, grouped by weekday, and proposes habits and preferences with the messages that support them. Code enforces the evidence: a habit needs 3 messages on 2 different days, a preference needs 2 messages.
 - An inferred statement's evidence is its source episodes, so forgetting cascades to inferences.
 - Reviews open goals and decisions against recent messages, closing achieved or dropped goals at the date of the message and recording decision outcomes.
+- Messages of a `--no-learn` turn are left out of both parts, so they are never shown or cited as evidence. A guest's messages (ADR 0027) are not left out here yet.
 
 ### Decay
 

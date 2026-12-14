@@ -14,6 +14,7 @@ from lucy.core.events import (
     ConfirmationResolved,
     Event,
     Interrupt,
+    NotLearned,
     PlaybackInterrupted,
     SentenceReady,
     TextDelta,
@@ -61,6 +62,7 @@ SAMPLES: list[Event] = [
     TurnEnded(session_id="s", turn_id="t1", reason="error", error="boom"),
     ToolsConfigured(session_id="s", turn_id="t3", names=("time", "look")),
     TurnWith(session_id="s", turn_id="t3", role="guest", name="Asha", basis="face", message_id="m"),
+    NotLearned(session_id="s", turn_id="t3", message_id="m"),
 ]
 
 
