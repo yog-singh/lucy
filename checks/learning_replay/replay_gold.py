@@ -18,7 +18,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from lucy.evals.matching import Match
 
-KINDS = ("fact", "preference", "habit", "decision", "goal", "instruction")
+KINDS = (
+    "fact",
+    "preference",
+    "habit",
+    "decision",
+    "goal",
+    "instruction",
+    "interest",
+    "opinion",
+)
 SEED = 30  # ADR 0030
 REPLY_CHARS = 200
 CONTEXT_CHARS = 200
@@ -45,7 +54,7 @@ HEADER = """\
 #                                { words = ["gym"], any = ["Monday", "weekly"] }]
 #                    `words`: all must appear; `any`: at least one must appear;
 #                    `kind` (optional, one or a list): fact, preference, habit,
-#                    decision, goal or instruction.
+#                    decision, goal, instruction, interest or opinion.
 #
 # Matching ignores case and accepts a plural or possessive ending ("cat" matches
 # "Cats", "cat's"), but whole words only ("physio" does not match

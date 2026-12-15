@@ -44,6 +44,12 @@ too). These guard rails are then enforced in code, whatever the model said:
 - `also_ends` only ends current habits and goals of the same subject that
   were shown, other than the target, and only with a supersession.
 
+Opinions, by code: a stated opinion of the user (kind opinion, subject the
+user, an object entity) replaces the user's current stated opinion on the same
+object entity without asking the model: it supersedes the most recent one
+(ending any older ones too), or reinforces it when the two are near-identical.
+Without such an opinion, the candidate goes through the usual path.
+
 Change events. Extraction marks a candidate that describes a change rather
 than a state ("The user switched to decaf"; `change=True`). Such a text is
 worded unlike the state it replaces ("The user drinks dark roast coffee":
@@ -86,7 +92,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Final, Literal
@@ -97,7 +103,14 @@ from lucy.core.gateway import LLMGateway, Priority
 from lucy.core.jobs import utc_now
 from lucy.core.types import Message, Role
 from lucy.memory import fts
-from lucy.memory.models import NewStatement, Origin, ScoredStatement, Statement, StatementKind
+from lucy.memory.models import (
+    USER_ENTITY_ID,
+    NewStatement,
+    Origin,
+    ScoredStatement,
+    Statement,
+    StatementKind,
+)
 from lucy.memory.policy import MemoryPolicy
 from lucy.memory.ports import GraphStore, GraphStoreError
 from lucy.prompts import load_prompt
@@ -286,6 +299,10 @@ class Reconciler:
                     reason="same statement from this turn in other words",
                 )
 
+        opinion = await self._later_opinion(new, episodes, hits, sibling)
+        if opinion is not None:
+            return opinion
+
         # Statements learned only from this pass's episodes (siblings from this
         # turn, or from an interrupted earlier run of it) are not reconciled
         # against: the user does not contradict or repeat themselves within one
@@ -324,6 +341,53 @@ class Reconciler:
             decision = await self._ask(new, shown)
             result = await self._apply(new, episodes, same_pass, shown, decision)
         return await self._end_related(new, result, same_pass, [h.statement.id for h in shown])
+
+    async def _later_opinion(
+        self,
+        new: NewStatement,
+        episodes: list[int],
+        hits: Sequence[ScoredStatement],
+        sibling: Callable[[Statement], bool],
+    ) -> ReconcileResult | None:
+        """The code rule for a stated opinion of the user (module docstring): it
+        replaces the user's current stated opinion on the same object entity,
+        without asking the model, or reinforces it when near-identical. None
+        when the rule does not apply."""
+        if (
+            new.kind is not StatementKind.OPINION
+            or new.origin is not Origin.STATED
+            or new.subject_id != USER_ENTITY_ID
+            or new.object_id is None
+        ):
+            return None
+        earlier = sorted(
+            (
+                s
+                for s in await self._graph.current_statements(
+                    new.subject_id, kinds=[StatementKind.OPINION]
+                )
+                if s.origin is Origin.STATED and s.object_id == new.object_id and not sibling(s)
+            ),
+            key=lambda s: (s.recorded_at, s.id),
+        )
+        if not earlier:
+            return None
+        target, older = earlier[-1], earlier[:-1]
+        near = any(
+            h.statement.id == target.id and h.score >= self.policy.near_identical_similarity
+            for h in hits
+        ) or fts.normalise(target.text) == fts.normalise(new.text)
+        if near:
+            result = await self._reinforce(
+                new, episodes, target, "the same opinion on the same subject"
+            )
+        else:
+            result = await self._supersede(
+                new, episodes, target, "a later opinion on the same subject"
+            )
+            if older:
+                result = await self._end_also(result, older)
+        return replace(result, asked_model=False)
 
     # --- The model's decision -------------------------------------------------
 

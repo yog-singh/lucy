@@ -46,6 +46,9 @@ Rules enforced in code, whatever the model says:
   after one lasagne) is a guess, and repeated choices are reflection's job.
   In the live evaluation every expected item was stated, and every inferred
   candidate was wrong or trivial.
+- An interest or an opinion (ADR 0030 section 4) is the user's: its subject
+  must be the user and its object the subject of interest or opinion as an
+  entity, else it is dropped. That statement is the entity's link to the user.
 - A plan is not a goal. A goal whose text or predicate says the user plans,
   is going to or intends to do something is dropped; a goal is what the user
   wants to achieve or is working towards. A plan produces nothing.
@@ -178,6 +181,9 @@ _CHANGE_TEXT: Final = re.compile(
 )
 #: "The user" as written before the user's name was known.
 _THE_USER: Final = re.compile(r"\b[Tt]he user\b")
+#: Kinds that are always the user's own view of a subject: subject the user,
+#: object the subject as an entity (ADR 0030 section 4).
+_USERS_VIEW: Final = frozenset({"interest", "opinion"})
 #: Entity types that need no link to the user (a decision is about the user by nature).
 _UNLINKED_OK: Final = frozenset({"decision"})
 #: Statements whose text still says "The user" rewritten per turn at most.
@@ -207,7 +213,9 @@ class ExtractedStatement(BaseModel):
     object_entity: EntityMention | None = None
     object_value: str | None = None
     text: str
-    kind: Literal["fact", "preference", "habit", "decision", "goal", "instruction"]
+    kind: Literal[
+        "fact", "preference", "habit", "decision", "goal", "instruction", "interest", "opinion"
+    ]
     origin: Literal["stated", "inferred"]
     valid_from: str | None = None
     valid_until: str | None = None
@@ -335,6 +343,8 @@ def check_candidate(
         return "both an object entity and an object value"
     if has_entity and obj is not None and len(_clean(obj.name)) > MAX_NAME_CHARS:
         return "object entity name too long"
+    if candidate.kind in _USERS_VIEW and not has_entity:
+        return f"an {candidate.kind} needs its subject as an object entity"
     try:
         start = parse_date(candidate.valid_from, today=today)
         end = parse_date(candidate.valid_until, today=today)
@@ -679,6 +689,12 @@ class Extractor:
                 await self._is_name_statement(candidate) or _calls_by_name(candidate, user)
             ):
                 reason = "the user's own name (the user entity carries it)"
+            if (
+                reason is None
+                and candidate.kind in _USERS_VIEW
+                and not await self.resolver.is_user(_clean(candidate.subject.name))
+            ):
+                reason = f"an {candidate.kind} is the user's own"
             if reason is None:
                 new = await self._resolve(candidate, observed, today, user_name)
                 if new is None:

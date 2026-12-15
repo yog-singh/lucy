@@ -34,6 +34,12 @@ class StatementKind(StrEnum):
     DECISION = "decision"
     GOAL = "goal"
     INSTRUCTION = "instruction"
+    FOCUS = "focus"
+    """On the user's mind now; inferred by code from observations (`lucy.memory.focus`)."""
+    INTEREST = "interest"
+    """Lasting: stated, or inferred when a focus keeps coming back."""
+    OPINION = "opinion"
+    """What the user thinks of a topic; stated only."""
 
 
 class Origin(StrEnum):

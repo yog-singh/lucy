@@ -16,6 +16,7 @@ from lucy.core.config import (
 )
 from lucy.memory import retrieval
 from lucy.memory.decay import DEFAULT_GRACE, DEFAULT_HALF_LIFE
+from lucy.memory.policy import FocusPolicy
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "lucy.example.toml"
 
@@ -56,10 +57,25 @@ def test_loads_example() -> None:
         extract_max_turns=4,
         decay_grace_days=30,
         decay_half_life_days=30,
+        focus_window_days=7,
+        focus_min_turns=3,
+        focus_min_conversations=2,
+        focus_lapse_days=14,
+        focus_half_life_days=7,
+        interest_weeks=3,
+        interest_periods=3,
     )
     # The example documents the defaults: keep them in step with the code.
     assert settings.learning.decay_grace_days == DEFAULT_GRACE.days
     assert settings.learning.decay_half_life_days == DEFAULT_HALF_LIFE.days
+    focus = FocusPolicy()
+    assert settings.learning.focus_window_days == focus.window.days
+    assert settings.learning.focus_min_turns == focus.min_turns
+    assert settings.learning.focus_min_conversations == focus.min_conversations
+    assert settings.learning.focus_lapse_days == focus.lapse.days
+    assert settings.learning.focus_half_life_days == focus.half_life.days
+    assert settings.learning.interest_weeks == focus.interest_weeks
+    assert settings.learning.interest_periods == focus.interest_periods
     assert settings.retrieval == RetrievalSettings(
         vector_min_similarity=retrieval.VECTOR_MIN_SIMILARITY,
         vector_margin=retrieval.VECTOR_MARGIN,

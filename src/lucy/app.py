@@ -115,11 +115,13 @@ from lucy.memory.extraction import (
 from lucy.memory.graph_store import SQLiteGraphStore
 from lucy.memory.maintenance import (
     DECAY_JOB,
+    FOCUS_JOB,
     MERGE_JOB,
     PROFILE_JOB,
     REEMBED_JOB,
     SUMMARIES_JOB,
     decay_handler,
+    focus_handler,
     merge_handler,
     profile_handler,
     reembed_handler,
@@ -127,6 +129,8 @@ from lucy.memory.maintenance import (
     schedule_maintenance,
     summaries_handler,
 )
+from lucy.memory.observing import Observer
+from lucy.memory.policy import FocusPolicy
 from lucy.memory.profile import ProfileWriter
 from lucy.memory.reconcile import Reconciler
 from lucy.memory.reflection import REFLECT_JOB, Reflector, reflection_handler
@@ -946,6 +950,23 @@ class LucyApp:
             half_life=default.half_life if half_life is None else timedelta(days=half_life),
         )
 
+    def _focus_policy(self) -> FocusPolicy:
+        learning = self.settings.learning
+        days = {
+            "window": learning.focus_window_days,
+            "lapse": learning.focus_lapse_days,
+            "half_life": learning.focus_half_life_days,
+        }
+        counts = {
+            "min_turns": learning.focus_min_turns,
+            "min_conversations": learning.focus_min_conversations,
+            "interest_weeks": learning.interest_weeks,
+            "interest_periods": learning.interest_periods,
+        }
+        values: dict[str, object] = {k: timedelta(days=v) for k, v in days.items() if v is not None}
+        values.update({k: v for k, v in counts.items() if v is not None})
+        return FocusPolicy.model_validate(values)
+
     def _build_handlers(
         self, gateway: LLMGateway, graph: SQLiteGraphStore, jobs: SQLiteJobStore
     ) -> dict[str, Handler]:
@@ -953,8 +974,17 @@ class LucyApp:
         # Extraction and reflection reconcile with the same model, policy and clock.
         reconciler = Reconciler(graph, gateway, role="extraction", clock=clock)
         gap = timedelta(minutes=self.settings.learning.conversation_gap_minutes)
+        focus = self._focus_policy()
+        observer = Observer(graph, gateway, clock=clock, focus_policy=focus)
         extract = extraction_handler(
-            Extractor(graph, gateway, clock=clock, reconciler=reconciler, conversation_gap=gap),
+            Extractor(
+                graph,
+                gateway,
+                clock=clock,
+                reconciler=reconciler,
+                conversation_gap=gap,
+                observer=observer,
+            ),
             jobs,
             max_turns=self.settings.learning.extract_max_turns,
             transient_errors=TRANSIENT_JOB_ERRORS,
@@ -962,6 +992,7 @@ class LucyApp:
         return {
             EXTRACT_JOB_KIND: self._then_refresh_profile(extract, jobs),
             DECAY_JOB: decay_handler(graph, policy=self._decay_policy(), clock=clock),
+            FOCUS_JOB: focus_handler(graph, policy=focus, clock=clock),
             PROFILE_JOB: profile_handler(ProfileWriter(gateway, graph, clock=clock), graph=graph),
             SUMMARIES_JOB: summaries_handler(gateway, graph),
             MERGE_JOB: merge_handler(gateway, graph, role="summary"),

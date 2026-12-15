@@ -17,11 +17,25 @@ In code, whatever the model says:
   dropped and counted (`ObservationReport.dropped`);
 - topics resolve to entities with `EntityResolver.resolve(any_type=True)`: an
   existing entity with that name or alias is used whatever its type, otherwise
-  a new one is created with the model's type (or "topic"). A topic that is the
-  user is dropped (the observation is kept, without a topic);
+  a new one is created with the model's type ("topic" when the type is empty or
+  a null-like string such as "null" or "none");
+- some topics are dropped, and the observation is kept without a topic
+  (`ObservationReport.untopiced` lists them): a topic that is the user (by
+  entity resolution), that names the user ("user", "user's location", "the
+  user's ...", "my ...", or the user's name alone) or Lucy ("Lucy", "Lucy's
+  features"), or whose name is on the stop-list of everyday look-ups and of
+  Lucy's own functions (`EVERYDAY_TOPICS`: the time, the date, the weather,
+  the calendar, email, reminders, timers, alarms and close variants; the
+  `stop_topics` argument replaces it). Names are compared lower-cased, without
+  punctuation, a leading "the", "today's", "current" or "your", and a plural
+  "s". These are look-ups through Lucy's tools, not subjects on the user's
+  mind (ADR 0030 section 4, as built);
 - a broader topic is resolved the same way and linked once by a statement
   `topic part_of broader` (kind fact, origin inferred), skipped when a current
   one exists; no reconciliation call.
+
+After the pass, focus and interest statements are brought up to date with the
+observation log (`focus.sync_focus`, code only).
 
 Turns nothing is learned from (a guest's, a `--no-learn` one) and turns without
 a user message are neither shown as turns to observe nor given observations.
@@ -37,7 +51,8 @@ cleared by a rebuild) only afterwards, so a retried pass does not double them.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final, Literal
@@ -49,6 +64,7 @@ from lucy.core.gateway import LLMGateway, Priority
 from lucy.core.jobs import utc_now
 from lucy.core.types import Message, Role
 from lucy.memory.conversations import Conversation, TurnSpan
+from lucy.memory.focus import FocusSyncResult, sync_focus
 from lucy.memory.models import (
     DEFAULT_USER_NAME,
     USER_ENTITY_ID,
@@ -60,7 +76,7 @@ from lucy.memory.models import (
     Origin,
     StatementKind,
 )
-from lucy.memory.policy import MemoryPolicy
+from lucy.memory.policy import FocusPolicy, MemoryPolicy
 from lucy.memory.ports import DERIVED_META_PREFIX, GraphStore
 from lucy.memory.resolution import EntityResolver
 from lucy.prompts import load_prompt
@@ -86,6 +102,49 @@ PART_OF: Final = "part_of"
 INTERRUPTED_NOTE: Final = "Interrupted Lucy's reply"
 #: Meta key marking a turn observed (cleared by `reset_graph`).
 OBSERVED_META: Final = f"{DERIVED_META_PREFIX}observed:"
+#: Topic types the model writes for "no type"; such a topic is a "topic".
+NULL_TYPES: Final = frozenset({"", "null", "none", "nil", "n/a"})
+#: Everyday look-ups and Lucy's own functions: never a topic (module docstring).
+#: Compared after `topic_key`; override with `Observer(stop_topics=...)`.
+EVERYDAY_TOPICS: Final = frozenset(
+    {
+        "time",
+        "current time",
+        "local time",
+        "time now",
+        "date",
+        "day",
+        "today",
+        "today's date",
+        "weather",
+        "weather forecast",
+        "forecast",
+        "temperature",
+        "calendar",
+        "schedule",
+        "agenda",
+        "appointment",
+        "calendar event",
+        "event",
+        "meeting",
+        "email",
+        "e-mail",
+        "mail",
+        "inbox",
+        "unread email",
+        "reminder",
+        "timer",
+        "alarm",
+        "to-do",
+        "todo",
+        "to-do list",
+    }
+)
+#: Leading words removed before comparing with the stop-list.
+_LEADING: Final = ("the ", "today's ", "todays ", "current ", "your ", "lucy's ")
+#: The first words of a topic name that refer to the user themself.
+_SELF_PREFIXES: Final = ("user ", "user's ", "users ", "the user", "my ", "myself", "me ")
+_SELF_NAMES: Final = frozenset({"user", "the user", "me", "myself", "i", "lucy", "lucy's"})
 
 
 # --- What the model returns ---------------------------------------------------
@@ -144,6 +203,10 @@ class ObservationReport:
     links: int = 0
     """Broader-topic statements written."""
     skipped: str | None = None
+    focus: FocusSyncResult | None = None
+    """What bringing focus and interest up to date did afterwards."""
+    untopiced: list[tuple[str, str]] = field(default_factory=list)
+    """Topic names dropped (the observation kept without a topic), with why."""
 
 
 def _clean(text: str | None) -> str:
@@ -174,6 +237,33 @@ def _user_messages(span: TurnSpan) -> list[EpisodeRecord]:
     return [r for r in span.episodes if isinstance(r.event, UserMessage)]
 
 
+def topic_key(name: str) -> str:
+    """`name` as compared with the stop-list: lower-cased, without punctuation
+    (apostrophes and hyphens kept), a leading "the", "today's", "current",
+    "your" or "Lucy's", or a plural "s"."""
+    key = " ".join(re.sub(r"[^\w'\- ]+", " ", name.lower().replace("\u2019", "'")).split())
+    changed = True
+    while changed:
+        changed = False
+        for word in _LEADING:
+            if key.startswith(word) and len(key) > len(word):
+                key, changed = key[len(word) :], True
+    if len(key) > 3 and key.endswith("s") and not key.endswith("ss"):
+        key = key[:-1]
+    return key
+
+
+def self_reference(name: str, user_names: Collection[str] = ()) -> bool:
+    """Whether the topic `name` refers to the user themself ("user", "the user's
+    location", "my schedule", the user's name alone) or to Lucy."""
+    text = " ".join(re.sub(r"[^\w' ]+", " ", name.lower().replace("\u2019", "'")).split())
+    if text in _SELF_NAMES or text.startswith("lucy ") or text.startswith("lucy's "):
+        return True
+    if any(text.startswith(p) for p in _SELF_PREFIXES):
+        return True
+    return text in {" ".join(n.lower().split()) for n in user_names if n != DEFAULT_USER_NAME}
+
+
 def _turn_ref(span: TurnSpan) -> str:
     return span.turn_id if span.turn_id is not None else span.key
 
@@ -192,6 +282,9 @@ class Observer:
         clock: Callable[[], datetime] = utc_now,
         chunk_turns: int = CHUNK_TURNS,
         resolver: EntityResolver | None = None,
+        focus_policy: FocusPolicy | None = None,
+        sync: bool = True,
+        stop_topics: Collection[str] = EVERYDAY_TOPICS,
     ) -> None:
         if chunk_turns < 1:
             raise ValueError("chunk_turns must be at least 1")
@@ -205,6 +298,9 @@ class Observer:
         self.resolver = resolver or EntityResolver(
             graph, gateway, policy=self.policy, role=role, priority=priority
         )
+        self.focus_policy = focus_policy or FocusPolicy()
+        self.sync = sync
+        self.stop_topics = frozenset(topic_key(t) for t in stop_topics)
         self._prompt = load_prompt("observations")
 
     async def unobserved(self, conversation: Conversation) -> list[TurnSpan]:
@@ -236,6 +332,10 @@ class Observer:
                 [_turn_ref(t) for t in chunk], items
             )
         await self.mark(pending)
+        if self.sync:
+            report.focus = await sync_focus(
+                self._graph, now=self._clock(), policy=self.focus_policy
+            )
         log.info(
             "conversation %s: %d observation(s) from %d turn(s), %d dropped, %d link(s)",
             conversation.key,
@@ -316,9 +416,9 @@ class Observer:
             span = chunk[noticed.turn - 1]
             sources = [r.id for r in _user_messages(span)]
             when = _user_messages(span)[0].event.ts
-            topic = await self._topic(noticed.topic, note)
+            topic = await self._topic(noticed.topic, note, report)
             if topic is not None and noticed.broader_topic is not None:
-                broader = await self._topic(noticed.broader_topic, note)
+                broader = await self._topic(noticed.broader_topic, note, report)
                 if broader is not None and broader != topic:
                     report.links += await self._link(topic, broader, sources, when)
             items.append(
@@ -353,16 +453,34 @@ class Observer:
             )
         return items
 
-    async def _topic(self, mention: TopicMention | None, note: str) -> int | None:
-        """The entity id of a topic mention, or None (no topic, or the user)."""
+    def dropped_topic(self, name: str, user_names: Collection[str] = ()) -> str | None:
+        """Why the topic `name` is not kept as a topic (module docstring), or None."""
+        if self_reference(name, user_names):
+            return "the user or Lucy"
+        if topic_key(name) in self.stop_topics:
+            return "an everyday look-up"
+        return None
+
+    async def _topic(
+        self, mention: TopicMention | None, note: str, report: ObservationReport | None = None
+    ) -> int | None:
+        """The entity id of a topic mention, or None (no topic, or a dropped one)."""
         if mention is None:
             return None
         name = _clean(mention.name)
-        if not name or len(name) > MAX_NAME_CHARS or name.lower() in {"none", "null", "lucy"}:
+        if not name or len(name) > MAX_NAME_CHARS or name.lower() in NULL_TYPES:
             return None
-        resolved = await self.resolver.resolve(
-            name, _clean(mention.type) or "topic", context=note, any_type=True
-        )
+        user = await self._graph.user_entity()
+        reason = self.dropped_topic(name, user.names)
+        if reason is not None:
+            log.info("topic %r dropped: %s", name, reason)
+            if report is not None:
+                report.untopiced.append((name, reason))
+            return None
+        kind = _clean(mention.type)
+        if kind.lower() in NULL_TYPES:
+            kind = "topic"
+        resolved = await self.resolver.resolve(name, kind, context=note, any_type=True)
         entity_id = resolved.entity.id
         return None if entity_id == USER_ENTITY_ID else entity_id
 

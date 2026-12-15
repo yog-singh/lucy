@@ -33,6 +33,7 @@ statement
   subject → entity          predicate        object → entity or value
   text         "Yogesh prefers short answers in the morning"
   kind         fact | preference | habit | decision | goal | instruction
+               | focus | interest | opinion
   origin       stated | inferred
   confidence   0.0–1.0      evidence_count
   valid_from   invalid_at   superseded_by
@@ -54,6 +55,9 @@ statement
 | Decision | "Chose SQLite over Neo4j, for simplicity" | Captured when made | Resurfaced when a similar choice comes up |
 | Goal | "Wants to ship the voice loop by January" | Stated | Tracked until done or dropped |
 | Instruction | "Don't read URLs aloud" | The user's corrections of Lucy's behaviour | Always loaded, every turn |
+| Focus | "Has been asking about the kite festival lately" | Inferred by code from observations (ADR 0030) | Retrieved when relevant; never in the profile |
+| Interest | "Is interested in kite flying" | Stated, or inferred when a focus keeps coming back | Retrieved when relevant; in the profile |
+| Opinion | "Thinks the new kite design is flimsy" | Stated only | Retrieved when relevant; in the profile |
 
 Decisions are stored as an entity of type `decision` with statements for the options considered, the option chosen, the reasoning, and later the outcome. This keeps the reasoning attached to the choice.
 
@@ -118,7 +122,7 @@ Every inferred statement links to the statements and episodes that support it.
 
 ### 4. Decay
 
-Inferred statements that have not been observed recently lose confidence on a slow schedule. Decay only lowers ranking; it never deletes. Stated statements, instructions and decisions do not decay.
+Inferred statements that have not been observed recently lose confidence on a slow schedule. Decay only lowers ranking; it never deletes. Stated statements, instructions, decisions and opinions do not decay. A focus has its own, faster rule (below), and the `part_of` links between topics are structure, not belief, so they do not decay.
 
 ### 5. Rewrite the profile
 
@@ -224,6 +228,8 @@ CREATE TABLE profile_versions (
 
 The implemented schema (migration 4) follows this sketch with added constraints. The user is entity id 1, created by the migration and never deleted or merged away.
 
+Migration 8 rebuilds the `statements` table so that `kind` may also be `focus`, `interest` or `opinion` (SQLite cannot alter a CHECK). Ids, sources, supersession links, indexes, triggers and the full-text index are kept; the vector tables are keyed by statement id and need nothing.
+
 Observations (migration 7, ADR 0030) are notes that something happened in a turn, not beliefs. They are counted later to infer what the user is focused on, and are never retrieved into a chat prompt or embedded.
 
 ```sql
@@ -276,6 +282,8 @@ All LLM roles use `gemma4:12b-mlx` with thinking off; the embedder is `embedding
 - Statements come only from what the user said. Lucy's replies and tool results are context. Extraction never emits inferred statements; inference belongs to reflection.
 - A single choice or order produces nothing. A preference is stored only when stated as one ("I always", "I can't stand"). A short-term plan is not a goal and produces nothing.
 - A new person or thing must come with a statement linking it to the user; unlinked new entities are logged.
+- Extraction also writes two stated kinds (ADR 0030 stage 3): an **interest** ("I'm really into astronomy") and an **opinion** ("I think the new pier is ugly"). Both have the user as subject and the subject of the interest or opinion as an object entity; code drops one without an object entity, or about anyone but the user. That statement is the entity's link to the user, so the subject needs no other. Asking about something, a one-off plan, liking a single thing and asking what Lucy thinks are neither. Opinions are never inferred.
+- A later stated opinion of the user on the same object entity replaces the current one by a code rule, without a reconcile call: it supersedes the most recent one (and ends any older ones), or reinforces it when near-identical. A different subject goes through reconciliation as usual.
 - A change of state is stored as the new state ("lives in Porto"), which supersedes the old one. The old statement ends at the date the user gave, or the date of the message, never the processing time.
 - A candidate that is worded as a change ("switched to decaf") gets one dedicated reconcile call: it sees the subject's statements down to a lower similarity (0.76), rewrites the change as the new state in the form of the statement it replaces ("drinks decaf"), and supersedes the old one. A change that only says what ended ("left Brightline") is kept as it is.
 - Giving something up is stored as a fact, and closes the goal and related habits.
@@ -290,11 +298,28 @@ All LLM roles use `gemma4:12b-mlx` with thinking off; the embedder is `embedding
 - The app requests the extraction job for the gap (plus a second) after each turn ends; a pending request is pushed back by a newer turn, as the profile rewrite is. At startup, `lucy memory work` and `lucy memory rebuild` it is requested at once (a delayed request is brought forward). A job that finds only open conversations enqueues a follow-up for when the oldest one closes. The eval harnesses use a gap of 0.
 - The observation pass (`lucy.memory.observing.Observer`) runs before the first of a conversation's turns is extracted: one call on the `extraction` role per chunk of at most 10 user turns (prompt `observations`), the earlier part of the conversation as context. The output has an entry for every numbered turn, each with a list of notes: type, topic (name and type) or null, broader topic or null, and the note. With a flat list of notes instead, `gemma4:12b-mlx` returned nothing for a whole chunk that began with small talk; listing every turn makes it go through them one by one. Turns nothing is learned from (a guest's, `--no-learn`) and turns without a user message are not shown and get nothing.
 - In code: a `PlaybackInterrupted` episode gives a `reaction` ("Interrupted Lucy's reply") without a model call; an item with an empty note or a turn number outside the chunk is dropped and counted.
-- Topics are resolved with the entity resolver in a mode that ignores the type on the name or alias step and applies no type penalty on the similarity step, so a "topic" Nvidia lands on the organisation Nvidia. A new topic entity gets the model's type, or `topic`. Statement entities are resolved as before. A topic that is the user is dropped.
+- Topics are resolved with the entity resolver in a mode that ignores the type on the name or alias step and applies no type penalty on the similarity step, so a "topic" Nvidia lands on the organisation Nvidia. A new topic entity gets the model's type, or `topic` when the type is empty or a null-like string ("null", "none"). Statement entities are resolved as before.
+- Some topics are dropped in code and the observation is kept without one (the report lists them): a topic that resolves to the user; a name that refers to the user ("user location", "the user's name", "my schedule", the user's name alone) or to Lucy ("Lucy's features"); and a name on a stop-list of everyday look-ups and of Lucy's own functions (`observing.EVERYDAY_TOPICS`: the time, the date, the weather, the calendar, email, reminders, timers, alarms and close variants; replaceable with `Observer(stop_topics=...)`). Names are compared lower-cased, without punctuation, a leading "the", "today's", "current" or "your", and a plural "s". A replay of the real log had turned time and calendar look-ups into focus periods. The prompt says the same, but the code does not rely on it.
 - A broader topic is resolved the same way and linked by one statement, `topic part_of broader` (fact, inferred, "Stripe IPO is part of Stripe"), skipped when a current one exists; no reconcile call. Being inferred, the link decays like other inferred statements.
 - Sources are the turn's user messages (and the interruption episode); `observed_at` is the turn's first user message; `conversation_start` is the start of the conversation's first turn, the same for all its turns. A chunk's write replaces what its turns already had (`replace_observations`), and turns are marked observed (a `derived.` meta key, cleared by a rebuild) only afterwards, so a retried job does not double them.
 - Failures follow the extraction job's rules: an outage fails the job without skipping; a conversation whose pass fails `max_turn_failures` times is marked observed without observations, and its turns still get statement extraction.
 - `lucy memory about NAME` shows how many observations an entity has; `checks/learning_replay` reports them by type and the topics with the most.
+
+### Focus and interest (ADR 0030 stage 3)
+
+- `lucy.memory.focus.infer` is a set of pure functions over the observation log, the `part_of` links current at `now`, and `now`. No model is called, and the result depends only on the log, so it is the same however often it runs and after a rebuild. The numbers are `FocusPolicy` values (`lucy.memory.policy`), overridable in `[learning]`.
+- Only `asked_about` and `mentioned` observations count, and only those at or before `now`. An observation on a narrower topic also counts for every broader topic reachable through `part_of` links; a cycle is followed once.
+- A topic becomes a **focus** at the first counting observation at which the trailing 7 days (that observation included) hold counting observations in at least 3 distinct turns across at least 2 conversations. Its evidence is the observations of that window and every later one that continues it.
+- A focus continues while each next counting observation comes less than 14 days after the previous one, and lapses 14 days after the last. A later burst that qualifies again starts a new period.
+- A current focus's confidence is 0.9 at its last observation and halves every 7 days since, with no grace period. A lapsed one keeps the value it had when it lapsed (0.225).
+- A topic becomes an **interest** at the moment its focus periods hold counting observations in 3 different ISO calendar weeks (of the UTC date), or when its third focus period starts, whichever comes first. A lapsing focus does not end it.
+- `sync_focus` makes the graph match: one statement per focus period (`user focused_on topic`, kind focus, origin inferred, "Dana has been asking about kite flying lately"; `valid_from` the period's start, `invalid_at` its end once lapsed, `last_observed_at` its last observation, sources the episodes of its observations), and one per interest (`user interested_in topic`, kind interest, origin inferred, starting at 0.7). A continuing period updates its statement in place, matched by start, else by overlapping time. An interest's `last_observed_at` follows the topic's latest counting observation; its confidence is set to 0.7 again only when that moves, and otherwise decays as other inferences do (30 days' grace, 30-day half-life).
+- A current stated interest in the topic blocks the inferred one. Stated statements are never touched. A focus or inferred interest that something else superseded or ended (a correction) is left alone and blocks recreating what it covered.
+- Anything the rule no longer supports (observations forgotten or a link removed) is deleted, not closed, so the graph is what it would be had those observations never existed. The episodes are kept.
+- It runs after each conversation's observation pass, and in the daily pass (`memory.focus`, after merging and before reflection, summaries and the profile). The profile never takes a focus; interests and opinions get a section of their own.
+- `lucy memory status` counts the new kinds like the others. `checks/learning_replay` reports current and lapsed focus periods and interests as of the day it runs, with the counts behind them.
+- When the sync deletes a focus or interest, an entity it pointed to that no statement and no observation refers to any more (a topic left behind after a forget or a re-observed turn) is deleted with it, as a forget does.
+- Known limits: calendar weeks are UTC weeks, so a question late on a Sunday night in India counts for the next week.
 
 ### Reflection
 
@@ -306,13 +331,14 @@ All LLM roles use `gemma4:12b-mlx` with thinking off; the embedder is `embedding
 
 ### Decay
 
-- Inferred facts, preferences, habits and goals are untouched for 30 days after last being observed, then halve every 30 days, down to 0.05. A weekly habit that stops falls below the 0.6 "uncertain" line about 47 days after it was last seen. A monthly habit that continues keeps rising.
+- Inferred facts, preferences, habits, goals and interests are untouched for 30 days after last being observed, then halve every 30 days, down to 0.05. A weekly habit that stops falls below the 0.6 "uncertain" line about 47 days after it was last seen. A monthly habit that continues keeps rising.
 - The result is the same however often decay runs.
+- A focus is left to `lucy.memory.focus`, and `part_of` links between topics never decay.
 
 ### Profile and maintenance
 
 - The profile is rewritten after the extraction backlog drains (60 seconds after the user goes quiet in a running app) and in the daily pass. The model call is skipped when the selected statements are unchanged.
-- Daily pass, in order: decay, duplicate-entity merging, reflection, entity summaries, profile. "Daily" means at most once per 24 hours while Lucy is running, checked at start and hourly.
+- Daily pass, in order: decay, duplicate-entity merging, focus and interest, reflection, entity summaries, profile. "Daily" means at most once per 24 hours while Lucy is running, checked at start and hourly.
 - Duplicate entities are found by name-to-name similarity (0.9) and confirmed by the model before merging.
 
 ### Retrieval

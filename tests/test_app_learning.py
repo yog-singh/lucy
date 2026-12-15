@@ -19,6 +19,7 @@ from lucy.core.types import Role
 from lucy.memory.extraction import EXTRACT_JOB_KIND
 from lucy.memory.maintenance import (
     DECAY_JOB,
+    FOCUS_JOB,
     MERGE_JOB,
     PROFILE_JOB,
     REEMBED_JOB,
@@ -77,6 +78,7 @@ async def test_learns_in_the_background_and_recalls_in_another_session(tmp_path:
         assert set(app.job_handlers) == {
             EXTRACT_JOB_KIND,
             DECAY_JOB,
+            FOCUS_JOB,
             PROFILE_JOB,
             SUMMARIES_JOB,
             MERGE_JOB,

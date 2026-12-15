@@ -1294,6 +1294,123 @@ class SQLiteGraphStore:
             changed = len(rows)
         return changed
 
+    async def update_derived_statement(
+        self,
+        statement_id: int,
+        *,
+        valid_from: datetime | None,
+        invalid_at: datetime | None,
+        last_observed_at: datetime,
+        confidence: float,
+        evidence_count: int,
+        episode_ids: Iterable[int],
+    ) -> Statement:
+        """Set a statement that code derives from the log (a focus or an inferred
+        interest, `lucy.memory.focus`) to exactly these values: its dates,
+        confidence, evidence count and sources (replacing the old ones). Text,
+        predicate, kind and supersession are untouched. Missing:
+        `GraphNotFoundError`; an end before the start or a value out of range:
+        `GraphStoreError` or `ValueError`, nothing changed."""
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError(f"confidence must be within [0, 1], got {confidence}")
+        episodes = sorted(set(episode_ids))
+        async with self._write() as conn:
+            if await _one(conn, "SELECT 1 FROM statements WHERE id = ?", (statement_id,)) is None:
+                raise GraphNotFoundError(f"statement {statement_id} does not exist")
+            await conn.execute(
+                "UPDATE statements SET valid_from = ?, invalid_at = ?, last_observed_at = ?,"
+                " confidence = ?, evidence_count = ? WHERE id = ?",
+                (
+                    _opt_ts(valid_from),
+                    _opt_ts(invalid_at),
+                    _ts(last_observed_at),
+                    confidence,
+                    max(1, evidence_count),
+                    statement_id,
+                ),
+            )
+            await conn.execute(
+                "DELETE FROM statement_sources WHERE statement_id = ?"
+                " AND episode_id NOT IN (SELECT value FROM json_each(?))",
+                (statement_id, _ids(episodes)),
+            )
+            await self._link_sources(conn, statement_id, episodes)
+            await self._vectors.set_invalid(conn, [statement_id], invalid_at)
+            [statement] = await self._statements(conn, [statement_id])
+        return statement
+
+    async def _delete_if_unreferenced(
+        self, conn: aiosqlite.Connection, entity_id: int
+    ) -> list[int] | None:
+        """Delete `entity_id` (with the entities merged into it) if no statement
+        and no observation refers to it; returns the ids deleted, or None if it
+        is still used. Never the user entity."""
+        if entity_id == USER_ENTITY_ID:
+            return None
+        used = await _one(
+            conn,
+            "SELECT 1 FROM statements WHERE subject_id = ?1 OR object_id = ?1"
+            " UNION ALL SELECT 1 FROM observations WHERE topic_id = ?1 LIMIT 1",
+            (entity_id,),
+        )
+        if used is not None:
+            return None
+        group = [
+            r[0]
+            for r in await _all(
+                conn,
+                "WITH RECURSIVE g(id) AS (SELECT ?1 UNION SELECT e.id FROM entities e"
+                " JOIN g ON e.merged_into = g.id) SELECT id FROM g",
+                (entity_id,),
+            )
+        ]
+        await conn.execute(
+            "DELETE FROM entities WHERE id IN (SELECT value FROM json_each(?))",
+            (_ids(group),),
+        )
+        await self._vectors.delete_entities(conn, group)
+        return group
+
+    async def delete_derived_statements(self, statement_ids: Iterable[int]) -> int:
+        """Delete statements that code derives from the log and that the log no
+        longer supports (`lucy.memory.focus`), with their sources and vectors.
+        Episodes are kept (unlike `forget_statements`). A statement they had
+        superseded keeps its end but loses the pointer. An entity that was
+        subject or object of a deleted statement and is now referred to by no
+        statement and no observation is deleted, as `forget_statements` does
+        (a topic left behind after a forget). Returns how many statements existed."""
+        ids = sorted(set(statement_ids))
+        if not ids:
+            return 0
+        async with self._write() as conn:
+            touched = {
+                eid
+                for row in await _all(
+                    conn,
+                    "SELECT subject_id, object_id FROM statements"
+                    " WHERE id IN (SELECT value FROM json_each(?))",
+                    (_ids(ids),),
+                )
+                for eid in row
+                if eid is not None
+            }
+            await conn.execute(
+                "UPDATE statements SET superseded_by = NULL"
+                " WHERE superseded_by IN (SELECT value FROM json_each(?))",
+                (_ids(ids),),
+            )
+            async with conn.execute(
+                "DELETE FROM statements WHERE id IN (SELECT value FROM json_each(?))",
+                (_ids(ids),),
+            ) as cursor:
+                deleted = cursor.rowcount
+            await self._vectors.delete_statements(conn, ids)
+            for eid in sorted(touched):
+                group = await self._delete_if_unreferenced(conn, eid)
+                if group:
+                    log.info("deleted entities %s, left unreferenced", group)
+        return deleted
+
     # --- Episodes (for the learning loop) -------------------------------------
 
     async def unextracted_episodes(self, limit: int = 50) -> list[EpisodeRecord]:
@@ -2147,27 +2264,8 @@ class SQLiteGraphStore:
             removed_entities: list[int] = []
             cleared: list[int] = []
             for eid in touched:
-                used = await _one(
-                    conn,
-                    "SELECT 1 FROM statements WHERE subject_id = ?1 OR object_id = ?1"
-                    " UNION ALL SELECT 1 FROM observations WHERE topic_id = ?1 LIMIT 1",
-                    (eid,),
-                )
-                if used is None:
-                    group = [
-                        r[0]
-                        for r in await _all(
-                            conn,
-                            "WITH RECURSIVE g(id) AS (SELECT ?1 UNION SELECT e.id FROM entities e"
-                            " JOIN g ON e.merged_into = g.id) SELECT id FROM g",
-                            (eid,),
-                        )
-                    ]
-                    await conn.execute(
-                        "DELETE FROM entities WHERE id IN (SELECT value FROM json_each(?))",
-                        (_ids(group),),
-                    )
-                    await self._vectors.delete_entities(conn, group)
+                group = await self._delete_if_unreferenced(conn, eid)
+                if group is not None:
                     removed_entities.extend(group)
                 elif eid in by_statement:
                     async with conn.execute(

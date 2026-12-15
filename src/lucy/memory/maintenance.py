@@ -53,7 +53,9 @@ from lucy.core.gateway import LLMGateway, Priority
 from lucy.core.jobs import Handler, Job, JobStatus, JobStore, utc_now
 from lucy.core.types import Message, Role
 from lucy.memory.decay import DecayPolicy, decay_inferred
+from lucy.memory.focus import sync_focus
 from lucy.memory.models import USER_ENTITY_ID, Entity, Origin, Statement, StatementKind
+from lucy.memory.policy import FocusPolicy
 from lucy.memory.ports import DERIVED_META_PREFIX, GraphStore
 from lucy.memory.profile import (
     ProfileWriter,
@@ -76,12 +78,21 @@ PROFILE_JOB: Final = "memory.profile"
 SUMMARIES_JOB: Final = "memory.summaries"
 MERGE_JOB: Final = "memory.merge_entities"
 REEMBED_JOB: Final = "memory.reembed"
+FOCUS_JOB: Final = "memory.focus"
 #: Interval-scheduled maintenance, in the order it should run: decay first (it
-#: changes confidences), merges before reflection and summaries (a merge
-#: changes the survivor's statements), reflection (`lucy.memory.reflection`)
-#: before summaries and the profile (so they include what it inferred), and
-#: the profile last.
-SCHEDULED_JOBS: Final = (DECAY_JOB, MERGE_JOB, REFLECT_JOB, SUMMARIES_JOB, PROFILE_JOB)
+#: changes confidences), merges before focus, reflection and summaries (a merge
+#: changes the survivor's statements and observations), focus and interest
+#: (`lucy.memory.focus`) and reflection (`lucy.memory.reflection`) before
+#: summaries and the profile (so they include what they inferred), and the
+#: profile last.
+SCHEDULED_JOBS: Final = (
+    DECAY_JOB,
+    MERGE_JOB,
+    FOCUS_JOB,
+    REFLECT_JOB,
+    SUMMARIES_JOB,
+    PROFILE_JOB,
+)
 #: The re-embed job continues itself under this dedupe key while its first run
 #: (keyed by `REEMBED_JOB`) is still running, and vice versa.
 REEMBED_CONTINUATION_KEY: Final = f"{REEMBED_JOB}.continue"
@@ -554,6 +565,20 @@ def decay_handler(
     return handle
 
 
+def focus_handler(
+    graph: GraphStore,
+    *,
+    policy: FocusPolicy | None = None,
+    clock: Callable[[], datetime] = utc_now,
+) -> Handler:
+    """Handler for `FOCUS_JOB`: `sync_focus` at the clock's time."""
+
+    async def handle(job: Job) -> None:
+        await sync_focus(graph, now=clock(), policy=policy)
+
+    return handle
+
+
 def profile_handler(writer: ProfileWriter, *, graph: GraphStore | None = None) -> Handler:
     """Handler for `PROFILE_JOB`; payload `{"force": true}` rewrites even if unchanged.
 
@@ -649,7 +674,7 @@ async def schedule_maintenance(
     `REEMBED_JOB` is enqueued whenever vectors are missing, regardless of
     the interval. Dedupe keys (the kind) mean a pending job is never
     duplicated: enqueueing returns it instead. All jobs are due at `now` and
-    enqueued in order (re-embed, decay, merge, reflect, summaries, profile), so a
+    enqueued in order (re-embed, decay, merge, focus, reflect, summaries, profile), so a
     runner that takes due jobs in id order runs them in that order.
 
     For an app that is not always running, call this at startup and then
