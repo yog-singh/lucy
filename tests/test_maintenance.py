@@ -17,6 +17,7 @@ from lucy.memory.decay import DecayPolicy
 from lucy.memory.graph_store import SQLiteGraphStore
 from lucy.memory.maintenance import (
     DECAY_JOB,
+    FOCUS_JOB,
     MERGE_JOB,
     PROFILE_JOB,
     REEMBED_CONTINUATION_KEY,
@@ -456,6 +457,7 @@ async def test_schedule_enqueues_due_jobs_in_order_once_per_interval(
     assert [j.kind for j in first] == [
         DECAY_JOB,
         MERGE_JOB,
+        FOCUS_JOB,
         REFLECT_JOB,
         SUMMARIES_JOB,
         PROFILE_JOB,
@@ -473,9 +475,9 @@ async def test_schedule_enqueues_due_jobs_in_order_once_per_interval(
     while (j := await jobs.claim(clock.now)) is not None:
         claimed.append(j.kind)
         await jobs.complete(j.id)
-    assert claimed == [DECAY_JOB, MERGE_JOB, REFLECT_JOB, SUMMARIES_JOB, PROFILE_JOB]
+    assert claimed == [DECAY_JOB, MERGE_JOB, FOCUS_JOB, REFLECT_JOB, SUMMARIES_JOB, PROFILE_JOB]
     later = await schedule_maintenance(jobs, graph, now=T0 + 2 * DAY)
-    assert len(later) == 5 and {j.id for j in later}.isdisjoint(j.id for j in first)
+    assert len(later) == 6 and {j.id for j in later}.isdisjoint(j.id for j in first)
 
 
 async def test_schedule_uses_a_custom_interval_and_survives_a_clock_going_back(
@@ -485,9 +487,9 @@ async def test_schedule_uses_a_custom_interval_and_survives_a_clock_going_back(
     await schedule_maintenance(jobs, graph, now=T0, interval=timedelta(hours=6))
     assert await schedule_maintenance(jobs, graph, now=T0 + timedelta(hours=5)) == []
     six = timedelta(hours=6)
-    assert len(await schedule_maintenance(jobs, graph, now=T0 + six, interval=six)) == 5
+    assert len(await schedule_maintenance(jobs, graph, now=T0 + six, interval=six)) == 6
     # A recorded time in the future (clock went back) does not block scheduling forever.
-    assert len(await schedule_maintenance(jobs, graph, now=T0 - DAY)) == 5
+    assert len(await schedule_maintenance(jobs, graph, now=T0 - DAY)) == 6
 
 
 async def test_schedule_enqueues_reembed_whenever_vectors_are_missing(

@@ -417,7 +417,72 @@ TURNS_B = [
 ]
 
 
-async def run_scenario(name, turns, extractor, graph, memory, sink):
+# --- Stage 3: stated interests and opinions (ADR 0030 section 4) ---------------
+# Appended after each scenario's turns and scored apart ("NEW TOTALS"), so the
+# totals of the turns above stay comparable with earlier runs.
+NEW_A = [
+    (
+        "2026-11-12T11:00",
+        "I'm really into astronomy, I've followed it since I was a kid.",
+        "That's a wonderful hobby.",
+        [E(words=["astronomy"], kind="interest")],
+    ),
+    (
+        "2026-11-12T11:05",
+        "Honestly, I think the new tram line is a waste of money.",
+        "A lot of people seem to agree.",
+        [E(words=["tram"], kind="opinion")],
+    ),
+    (
+        "2026-11-12T11:10",
+        "When is the next meteor shower?",
+        "The Geminids peak on the 14th of December.",
+        [],
+    ),
+    (
+        "2026-11-12T11:15",
+        "What do you think about the tram line?",
+        "I don't have opinions, but it has been in the news a lot.",
+        [],
+    ),
+    (
+        "2026-11-12T11:20",
+        "I've changed my mind about the tram line, it's actually made my commute much easier.",
+        "Glad it's working out.",
+        [E(words=["tram"], kind="opinion", outcome="supersede")],
+    ),
+    (
+        "2026-11-12T11:25",
+        "Can you find me a good documentary about black holes for tonight?",
+        "Here are a few options.",
+        [],
+    ),
+]
+NEW_B = [
+    (
+        "2026-11-10T09:00",
+        "I follow chip stocks pretty closely, mostly the big foundries.",
+        "Interesting sector.",
+        [E(words=["chip"], kind="interest")],
+    ),
+    (
+        "2026-11-10T09:05",
+        "How are chip stocks doing today?",
+        "Mostly up this morning.",
+        [],
+    ),
+    (
+        "2026-11-10T09:10",
+        "I think open-plan offices are terrible for concentration.",
+        "Many people find them noisy.",
+        [E(words=["open-plan"], kind="opinion")],
+    ),
+    ("2026-11-10T09:15", "I'm going to the climbing wall on Sunday.", "Have fun!", []),
+]
+
+
+async def run_scenario(name, turns, extractor, graph, memory, sink, new_from=None):
+    """`new_from`: turns after this many are scored into separate "new" totals."""
     rows = []
     totals = dict(
         expected=0,
@@ -431,8 +496,10 @@ async def run_scenario(name, turns, extractor, graph, memory, sink):
         nothing_ok=0,
         dropped=0,
     )
+    old_totals, new_totals = totals, dict.fromkeys(totals, 0)
     seconds = []
     for i, (when, user, reply, expected) in enumerate(turns, start=1):
+        totals = new_totals if new_from is not None and i > new_from else old_totals
         ts = datetime.fromisoformat(when).replace(tzinfo=UTC)
         turn = f"{name}{i}"
         await memory.append_episode(UserMessage(session_id=name, turn_id=turn, ts=ts, text=user))
@@ -560,9 +627,11 @@ async def run_scenario(name, turns, extractor, graph, memory, sink):
         print(
             f"  {s.id:3d} subj={s.subject_id} obj={s.object_id} {s.kind.value}/{s.origin.value} c={s.confidence:.2f} n={s.evidence_count} {s.text!r}{vf}{flag}"
         )
-    print(f"\n[{name}] TOTALS", json.dumps(totals))
+    print(f"\n[{name}] TOTALS", json.dumps(old_totals))
+    if new_from is not None and len(turns) > new_from:
+        print(f"[{name}] NEW TOTALS (turns after {name}{new_from})", json.dumps(new_totals))
     print(f"[{name}] seconds/turn: mean={sum(seconds) / len(seconds):.2f} max={max(seconds):.2f}")
-    sink[name] = dict(totals=totals, rows=rows, seconds=seconds)
+    sink[name] = dict(totals=old_totals, new_totals=new_totals, rows=rows, seconds=seconds)
 
 
 async def checks_b(graph) -> None:
@@ -690,6 +759,42 @@ async def checks_b(graph) -> None:
     print("\n".join(out))
 
 
+async def checks_new(name, graph) -> None:
+    """End-state checks for the stage 3 turns: one current opinion per subject,
+    stated interests and opinions are the user's, nothing inferred."""
+    from lucy.memory.models import USER_ENTITY_ID
+
+    allst = await graph.list_statements(current_only=False)
+    mine = [s for s in allst if s.kind.value in ("interest", "opinion")]
+    out = []
+
+    def ok(label, cond, detail=""):
+        out.append(f"  {'PASS' if cond else 'FAIL'} {label} {detail}")
+
+    ok(
+        "interests and opinions are the user's, about an entity",
+        all(s.subject_id == USER_ENTITY_ID and s.object_id is not None for s in mine),
+        str([s.text for s in mine if s.subject_id != USER_ENTITY_ID or s.object_id is None]),
+    )
+    ok("none inferred", all(s.origin.value == "stated" for s in mine))
+    current = [s for s in mine if s.kind.value == "opinion" and s.invalid_at is None]
+    objects = [s.object_id for s in current]
+    ok("one current opinion per subject", len(objects) == len(set(objects)), str(objects))
+    if name == "A":
+        tram = [s for s in mine if s.kind.value == "opinion" and "tram" in s.text.lower()]
+        ok(
+            "the first tram opinion is superseded by the second",
+            len(tram) >= 2 and sum(s.invalid_at is None for s in tram) == 1,
+            str([(s.text, s.invalid_at is None) for s in tram]),
+        )
+        asked = [
+            s.text for s in allst if "meteor" in s.text.lower() or "documentar" in s.text.lower()
+        ]
+        ok("no statement from questions or requests", not asked, str(asked))
+    print(f"\n[{name}] NEW CHECKS")
+    print("\n".join(out))
+
+
 async def main(
     config: str, label: str, out_base: Path, which: str = "AB", limit: int | None = None
 ) -> None:
@@ -703,17 +808,19 @@ async def main(
     embedder = registry.create("embedder", settings.embedder.adapter, **settings.embedder.options)
     await llm_warm(gateway)
     sink = {}
-    for name, turns in (("A", TURNS), ("B", TURNS_B)):
+    for name, base, extra in (("A", TURNS, NEW_A), ("B", TURNS_B, NEW_B)):
         if name not in which:
             continue
+        turns = base + extra
         turns = turns[:limit] if limit else turns
         db = fresh_db(out_base / f"{label}-{name}")
         memory = SQLiteMemoryStore(db)
         graph = SQLiteGraphStore(db, embedder, clock=lambda: TODAY)
         extractor = Extractor(graph, gateway, clock=lambda: TODAY)
-        await run_scenario(name, turns, extractor, graph, memory, sink)
+        await run_scenario(name, turns, extractor, graph, memory, sink, new_from=len(base))
         if name == "B":
             await checks_b(graph)
+        await checks_new(name, graph)
         await graph.close()
         await memory.close()
     out = out_base / f"{label}.json"

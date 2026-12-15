@@ -1,7 +1,9 @@
 """Confidence decay of inferred statements (docs/memory.md "4. Decay", ADR 0012).
 
-An inferred fact, preference, habit or goal that stops being observed slowly
-loses confidence. Stated statements, instructions and decisions never decay.
+An inferred fact, preference, habit, goal or interest that stops being observed
+slowly loses confidence. Stated statements, instructions and decisions never
+decay. Nor do a focus (its confidence is set by `lucy.memory.focus`) and the
+`part_of` links between topics, which are structure, not belief.
 Decay only lowers `confidence` (and so ranking); it never deletes or
 invalidates anything.
 
@@ -77,7 +79,10 @@ DECAYING_KINDS: Final = (
     StatementKind.PREFERENCE,
     StatementKind.HABIT,
     StatementKind.GOAL,
+    StatementKind.INTEREST,
 )
+#: Predicates of inferred statements that never decay: links between topics.
+NON_DECAYING_PREDICATES: Final = frozenset({"part_of"})
 #: Per-statement decay records: `RECORD_PREFIX + zero-padded statement id`.
 RECORD_PREFIX: Final = f"{DERIVED_META_PREFIX}decay.s."
 #: When the last decay run completed (ISO 8601 UTC).
@@ -220,7 +225,9 @@ async def decay_inferred(
         if not batch:
             break
         after = batch[-1].id
-        batch = [s for s in batch if s.is_current(now)]
+        batch = [
+            s for s in batch if s.is_current(now) and s.predicate not in NON_DECAYING_PREDICATES
+        ]
         examined += len(batch)
         stored = await graph.get_meta_many(record_key(s.id) for s in batch)
         confidences: dict[int, float] = {}

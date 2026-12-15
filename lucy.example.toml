@@ -243,6 +243,20 @@ conversation_gap_minutes   = 5
 # punished. Stated statements never decay.
 decay_grace_days           = 30
 decay_half_life_days       = 30
+# Focus and interest (ADR 0030), worked out in code from what the user asks
+# about. A topic becomes a focus with observations in `focus_min_turns` turns
+# across `focus_min_conversations` conversations within `focus_window_days`; it
+# lapses `focus_lapse_days` after the last one, and its confidence halves every
+# `focus_half_life_days`. It becomes a lasting interest once its focus periods
+# span `interest_weeks` calendar weeks, or when it becomes a focus for the
+# `interest_periods`-th time. Starting values, to be tuned on the replay.
+focus_window_days          = 7
+focus_min_turns            = 3
+focus_min_conversations    = 2
+focus_lapse_days           = 14
+focus_half_life_days       = 7
+interest_weeks             = 3
+interest_periods           = 3
 
 [retrieval]
 # Optional; these are the defaults. Which statements a turn gets. The similarity

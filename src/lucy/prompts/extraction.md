@@ -7,12 +7,15 @@ Store lasting things the user says outright, worth knowing weeks later:
 - preferences and habits the user states as such ("I prefer", "I always", "I never", "I can't stand", "every Tuesday I")
 - goals: what the user wants to achieve or is working towards
 - decisions, and instructions about how Lucy should behave
+- interests: a subject the user says they follow or are into in a lasting way ("I follow chip stocks", "I'm really into astronomy")
+- opinions: the user's judgement of a subject ("I think the new stadium is a waste of money"). A reason given for a choice or a change is not an opinion. When the user changes their mind, store the new opinion.
 
-Return an empty list for: greetings, small talk, thanks, questions, requests for information or help, hypotheticals ("if I ever..."), anything about this conversation itself, and passing details (what the user is doing right now, today's weather). Also for:
+Return an empty list for: greetings, small talk, thanks, questions (also asking what Lucy thinks), requests for information or help, hypotheticals ("if I ever..."), anything about this conversation itself, and passing details (what the user is doing right now, today's weather). Also for:
 - one choice, order or request ("I'll take the window seat", "pad thai again please", "let's go with the lasagne", "shorter please"). One choice is not a preference and not a decision.
 - plans and intentions ("I'm going to cycle to work next week", "I'm repainting the kitchen on Saturday"). A plan is not a goal.
 - requests to set, list or cancel reminders and timers ("remind me to call the bank at 5", "set a timer for ten minutes"). They are commands, not facts about the user; store only a lasting fact the user reveals along the way.
 - anything you would have to guess or conclude. Store only what the user said.
+Asking about a subject, even twice, is not an interest; nor is a one-off plan or liking one single thing.
 Many turns have nothing to store; then return an empty list.
 
 Each statement:
@@ -20,7 +23,7 @@ Each statement:
 - predicate: a short phrase such as "lives in", "works as", "sister", "prefers".
 - object_entity: the named person, place, organisation or thing the statement points to, if any. object_value: a plain value instead ("vegetarian", "7am"). Never both: if one is set, the other is null. Make two statements if you need both ("works as" a value, "works at" an organisation).
 - text: one complete sentence in the third person that makes sense on its own. Use the user's name, or "The user" if the name is not known. Never write "I", "you", "he" or "she" without a name.
-- kind: fact, preference, habit, decision, goal or instruction. An instruction is the user telling Lucy how to behave or what to call them ("don't read links aloud", "call me Dee"); its text starts with "Lucy should".
+- kind: fact, preference, habit, decision, goal, instruction, interest or opinion. An instruction is the user telling Lucy how to behave or what to call them ("don't read links aloud", "call me Dee"); its text starts with "Lucy should". An interest or opinion has subject "user" and the subject of the interest or opinion as object_entity (type topic, or person, place or organisation).
 - origin: "stated".
 - valid_from: the date it became or will become true; valid_until: the date it stops being true. YYYY-MM-DD, only when the user gives a time ("since March", "until next Friday", "last month"). Work it out from the date of this turn. Otherwise null. A goal's deadline goes in the text as a date ("by April 2027"), never in valid_until.
 
@@ -72,6 +75,14 @@ User: I swim every Tuesday before work, and I want to do a 5k open-water swim by
 {"user_name": null, "statements": [
  {"subject": {"name": "user", "type": "person"}, "predicate": "swims", "object_entity": null, "object_value": "every Tuesday before work", "text": "Dana swims every Tuesday before work.", "kind": "habit", "origin": "stated", "valid_from": null, "valid_until": null},
  {"subject": {"name": "user", "type": "person"}, "predicate": "wants to do", "object_entity": null, "object_value": "a 5k open-water swim", "text": "Dana wants to do a 5k open-water swim by September 2026.", "kind": "goal", "origin": "stated", "valid_from": null, "valid_until": null}]}
+
+User: I've been into birdwatching for years. Honestly, I think the new bypass was a mistake.
+{"user_name": null, "statements": [
+ {"subject": {"name": "user", "type": "person"}, "predicate": "is interested in", "object_entity": {"name": "birdwatching", "type": "topic"}, "object_value": null, "text": "Dana is interested in birdwatching.", "kind": "interest", "origin": "stated", "valid_from": null, "valid_until": null},
+ {"subject": {"name": "user", "type": "person"}, "predicate": "thinks", "object_entity": {"name": "new bypass", "type": "topic"}, "object_value": null, "text": "Dana thinks the new bypass was a mistake.", "kind": "opinion", "origin": "stated", "valid_from": null, "valid_until": null}]}
+
+User: What do you think of the new bypass? And who won the snooker last night?
+{"user_name": null, "statements": []}
 
 User: I gave up on Spanish last week, and I'm in Rome until Sunday.
 {"user_name": null, "statements": [

@@ -153,6 +153,20 @@ class LearningSettings(BaseModel):
     decay_half_life_days: float | None = Field(default=None, gt=0)
     """After the grace period, confidence halves every this many days of not being
     observed. None: the memory module's default."""
+    focus_window_days: float | None = Field(default=None, gt=0)
+    """Focus and interest (ADR 0030; `lucy.memory.policy.FocusPolicy`, whose
+    defaults apply for None): the trailing window in which a topic needs
+    `focus_min_turns` turns across `focus_min_conversations` conversations."""
+    focus_min_turns: int | None = Field(default=None, ge=1)
+    focus_min_conversations: int | None = Field(default=None, ge=1)
+    focus_lapse_days: float | None = Field(default=None, gt=0)
+    """A focus lapses this many days after its last observation."""
+    focus_half_life_days: float | None = Field(default=None, gt=0)
+    """A current focus's confidence halves every this many days."""
+    interest_weeks: int | None = Field(default=None, ge=1)
+    """Calendar weeks of focus that make a topic an interest."""
+    interest_periods: int | None = Field(default=None, ge=1)
+    """The focus period whose start makes a topic an interest."""
 
 
 class RetrievalSettings(BaseModel):

@@ -81,7 +81,7 @@ def count(path: Path, table: str) -> int:
 
 
 async def test_fresh_database_has_graph_schema_and_user(graph: SQLiteGraphStore, path: Path):
-    assert query(path, "PRAGMA user_version")[0][0] == len(migrations.MIGRATIONS) == 7
+    assert query(path, "PRAGMA user_version")[0][0] == len(migrations.MIGRATIONS) == 8
     user = await graph.user_entity()
     assert (user.id, user.type, user.name, user.aliases, user.summary) == (
         USER_ENTITY_ID,
@@ -125,6 +125,77 @@ async def test_migration_3_to_4_preserves_episodes_traces_and_jobs(path: Path, c
     async with SQLiteJobStore(path) as jobs:
         job = await jobs.get(1)
         assert job is not None and job.kind == "extract" and job.payload == {"n": 1}
+
+
+async def test_migration_7_to_8_keeps_statements_sources_and_observations(path: Path, clock: Clock):
+    from lucy.memory.models import NewObservation, ObservationType
+    from lucy.memory.vector_index import load_vec
+
+    conn = await aiosqlite.connect(path, autocommit=True)
+    await conn.execute("PRAGMA foreign_keys = ON")
+    assert await apply_migrations(conn, migrations.MIGRATIONS[:7]) == 7
+    await load_vec(conn)
+    old = SQLiteGraphStore(path, HashingEmbedder(), clock=clock)
+    old._conn = conn  # stay on version 7
+    memory = SQLiteMemoryStore(path)
+    memory._conn = await aiosqlite.connect(path, autocommit=True)
+    e1 = await log(memory, UserMessage(session_id="s", turn_id="t1", text="I live in Leeds"))
+    e2 = await log(memory, UserMessage(session_id="s", turn_id="t2", text="moved to York"))
+    await memory.close()
+    leeds = await old.add_statement(new("User lives in Leeds", predicate="lives_in"), [e1])
+    york = await old.supersede(
+        leeds.id, new("User lives in York", predicate="lives_in", valid_from=T0), [e2]
+    )
+    await old.add_statement(new("Prefers tea", kind=StatementKind.PREFERENCE), [e1, e2])
+    topic = await old.create_entity("topic", "Kite flying")
+    await old.add_observations(
+        [
+            (
+                NewObservation(
+                    type=ObservationType.ASKED_ABOUT,
+                    topic_id=topic.id,
+                    note="Asked about kites",
+                    turn_id="t1",
+                    observed_at=T0,
+                    conversation_start=T0,
+                ),
+                [e1],
+            )
+        ]
+    )
+    tables = ("statements", "statement_sources", "observations", "observation_sources", "entities")
+    before = {t: query(path, f"SELECT * FROM {t} ORDER BY 1, 2") for t in tables}
+    vectors = await vector_ids(old, "statements")
+    await old.close()
+    assert query(path, "PRAGMA user_version")[0][0] == 7
+
+    async with SQLiteGraphStore(path, HashingEmbedder(), clock=clock) as graph:
+        assert query(path, "PRAGMA user_version")[0][0] == 8
+        assert {t: query(path, f"SELECT * FROM {t} ORDER BY 1, 2") for t in tables} == before
+        assert await vector_ids(graph, "statements") == vectors
+        assert query(path, "PRAGMA foreign_key_check") == []
+        fts_consistent(path)
+        hits = await graph.keyword_statements("York")
+        assert [h.statement.id for h in hits] == [york.id]
+        reread = await graph.get_statement(leeds.id)
+        assert reread is not None and reread.superseded_by == york.id and reread.sources == [e1]
+        focus = await graph.add_statement(new("User has been asking about kites", kind="focus"))
+        assert focus.kind is StatementKind.FOCUS
+        fts_consistent(path)
+        with pytest.raises(sqlite3.IntegrityError):
+            with sqlite3.connect(path) as raw:
+                raw.execute("UPDATE statements SET kind = 'bogus' WHERE id = ?", (focus.id,))
+        names = {row[0] for row in query(path, "SELECT name FROM sqlite_master")}
+        assert {
+            "statements_subject",
+            "statements_object",
+            "statements_superseded_by",
+            "statements_kind",
+            "statements_fts_insert",
+            "statements_fts_delete",
+            "statements_fts_update",
+        } <= names
+        assert "statements_m8" not in names
 
 
 async def test_stores_without_sqlite_vec_still_work_on_the_file(

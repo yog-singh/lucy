@@ -24,6 +24,7 @@ A different embedder needs these measured again.
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -101,3 +102,44 @@ class MemoryPolicy(BaseModel):
         if Origin(origin) is Origin.STATED:
             value = max(value, self.stated_floor)
         return min(max(value, 0.0), 1.0)
+
+
+class FocusPolicy(BaseModel):
+    """The rule that turns observations into focus and interest (ADR 0030 section 4,
+    `lucy.memory.focus`). Starting values chosen without data, to be tuned on the
+    replay of the user's log (`checks/learning_replay`). Overridable in `[learning]`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    window: timedelta = timedelta(days=7)
+    """A topic becomes a focus when its counting observations within this trailing
+    window reach both minimums below."""
+    min_turns: int = Field(3, ge=1)
+    """Distinct turns needed within `window`."""
+    min_conversations: int = Field(2, ge=1)
+    """Distinct conversations needed within `window`."""
+    lapse: timedelta = timedelta(days=14)
+    """A focus continues while each next counting observation comes sooner than this
+    after the previous one, and lapses this long after the last one."""
+    start_confidence: float = Field(0.9, ge=0.0, le=1.0)
+    """A current focus's confidence at its last observation."""
+    half_life: timedelta = timedelta(days=7)
+    """A current focus's confidence halves every this long since its last
+    observation, with no grace period."""
+    interest_weeks: int = Field(3, ge=1)
+    """A topic becomes an interest once its focus periods hold counting observations
+    in this many different ISO calendar weeks..."""
+    interest_periods: int = Field(3, ge=1)
+    """...or when its focus period number `interest_periods` starts (it came back
+    after lapsing)."""
+    interest_confidence: float = Field(0.7, ge=0.0, le=1.0)
+    """An inferred interest's confidence, set again whenever its last observation
+    moves; from then on it decays like other inferred statements."""
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.window <= timedelta(0) or self.lapse <= timedelta(0):
+            raise ValueError("window and lapse must be positive")
+        if self.half_life <= timedelta(0):
+            raise ValueError("half_life must be positive")
+        return self

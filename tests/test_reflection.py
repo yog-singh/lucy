@@ -18,6 +18,7 @@ from lucy.core.types import LLMChunk
 from lucy.memory.graph_store import SQLiteGraphStore
 from lucy.memory.maintenance import (
     DECAY_JOB,
+    FOCUS_JOB,
     MERGE_JOB,
     PROFILE_JOB,
     SUMMARIES_JOB,
@@ -932,15 +933,16 @@ async def test_reflection_is_scheduled_after_merging_and_before_summaries(
         assert [j.kind for j in first] == [
             DECAY_JOB,
             MERGE_JOB,
+            FOCUS_JOB,
             REFLECT_JOB,
             SUMMARIES_JOB,
             PROFILE_JOB,
         ]
-        reflect = first[2]
+        reflect = first[3]
         assert reflect.dedupe_key == REFLECT_JOB
         again = await schedule_maintenance(jobs, graph, now=T0 + DAY)
-        assert again[2].id == reflect.id  # still pending: not duplicated
-        assert len({j.id for j in again}) == 5
+        assert again[3].id == reflect.id  # still pending: not duplicated
+        assert len({j.id for j in again}) == 6
         assert json.dumps([j.kind for j in again]) == json.dumps([j.kind for j in first])
 
 

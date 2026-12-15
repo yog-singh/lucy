@@ -7,7 +7,8 @@ user, asks the `summary` model for a plain-text profile of at most about
 store keeps the old ones).
 
 Selection (`select_profile_input`): current statements only; never
-instructions (they are loaded into every turn separately) and never uncertain
+instructions (they are loaded into every turn separately), never a focus (it is
+short-lived; ADR 0030) and never uncertain
 inferences (inferred with confidence below `min_inferred_confidence`). The
 candidates are grouped into sections:
 
@@ -17,7 +18,8 @@ candidates are grouped into sections:
   few of their own statements;
 - work and projects: the user's facts about projects and organisations, and a
   few statements about the most-mentioned projects;
-- goals, preferences, habits: the user's statements of those kinds;
+- goals, preferences, habits, interests and opinions: the user's statements of
+  those kinds (interests and opinions share a section);
 - recent decisions: the most recently recorded decisions, about anyone.
 
 Within a section, statements rank by confidence times a recency weight that
@@ -311,8 +313,13 @@ class ProfileInput:
         return [s.id for s in self.statements]
 
 
+#: Kinds never put in the profile: instructions are loaded separately, a focus is
+#: short-lived.
+_NEVER_IN_PROFILE: Final = frozenset({StatementKind.INSTRUCTION, StatementKind.FOCUS})
+
+
 def _eligible(statement: Statement, policy: ProfilePolicy, now: datetime) -> bool:
-    if statement.kind is StatementKind.INSTRUCTION or not statement.is_current(now):
+    if statement.kind in _NEVER_IN_PROFILE or not statement.is_current(now):
         return False
     return not (
         statement.origin is Origin.INFERRED
@@ -370,6 +377,8 @@ async def select_profile_input(
         StatementKind.PREFERENCE: [],
         StatementKind.HABIT: [],
         StatementKind.DECISION: [],
+        StatementKind.INTEREST: [],
+        StatementKind.OPINION: [],
     }
     for statement in about_user:
         eid = other(statement)
@@ -415,6 +424,10 @@ async def select_profile_input(
         ("Goals", by_kind[StatementKind.GOAL]),
         ("Preferences", by_kind[StatementKind.PREFERENCE]),
         ("Habits", by_kind[StatementKind.HABIT]),
+        (
+            "Interests and opinions",
+            by_kind[StatementKind.INTEREST] + by_kind[StatementKind.OPINION],
+        ),
     ]
     for _, items in ranked:
         items.sort(key=lambda s: (-_score(s, policy, now), s.id))

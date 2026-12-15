@@ -229,5 +229,84 @@ MIGRATIONS: Final[tuple[str, ...]] = (
     ) WITHOUT ROWID;
     CREATE INDEX observation_sources_episode ON observation_sources(episode_id, observation_id);
     """,
+    # 8: three more statement kinds (ADR 0030 section 4): focus, interest, opinion.
+    # SQLite cannot alter a CHECK, so the table is rebuilt with the same columns
+    # and ids. The rebuild runs with foreign keys on, so dropping the old table
+    # would cascade into statement_sources: those rows are kept aside and put
+    # back. The FTS triggers are dropped first (the implicit delete must not
+    # touch the index) and recreated, and the external-content FTS index is
+    # rebuilt from the new table. Vector tables are keyed by statement id and
+    # need nothing. `superseded_by` is copied without its value and set again
+    # after the rename: a row of the new table pointing into the old one would
+    # be a foreign key violation when the old table is dropped.
+    """
+    CREATE TEMP TABLE _m8_sources AS SELECT statement_id, episode_id FROM statement_sources;
+    CREATE TEMP TABLE _m8_superseded AS
+      SELECT id, superseded_by FROM statements WHERE superseded_by IS NOT NULL;
+
+    DROP TRIGGER statements_fts_insert;
+    DROP TRIGGER statements_fts_delete;
+    DROP TRIGGER statements_fts_update;
+
+    CREATE TABLE statements_m8 (
+      id               INTEGER PRIMARY KEY,
+      subject_id       INTEGER NOT NULL REFERENCES entities(id),
+      predicate        TEXT NOT NULL CHECK (predicate <> ''),
+      object_id        INTEGER REFERENCES entities(id),
+      object_value     TEXT,
+      text             TEXT NOT NULL CHECK (text <> ''),
+      kind             TEXT NOT NULL CHECK (kind IN
+                         ('fact', 'preference', 'habit', 'decision', 'goal', 'instruction',
+                          'focus', 'interest', 'opinion')),
+      origin           TEXT NOT NULL CHECK (origin IN ('stated', 'inferred')),
+      confidence       REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+      evidence_count   INTEGER NOT NULL DEFAULT 1 CHECK (evidence_count >= 1),
+      valid_from       TEXT,                     -- ISO 8601 UTC, fixed width; NULL = unknown
+      invalid_at       TEXT,                     -- NULL = still true
+      superseded_by    INTEGER REFERENCES statements(id),
+      recorded_at      TEXT NOT NULL,
+      last_observed_at TEXT NOT NULL,
+      -- An object is an entity, a literal, or absent; never both.
+      CHECK (object_id IS NULL OR object_value IS NULL),
+      CHECK (superseded_by IS NULL OR (invalid_at IS NOT NULL AND superseded_by <> id)),
+      CHECK (valid_from IS NULL OR invalid_at IS NULL OR invalid_at >= valid_from)
+    );
+    INSERT INTO statements_m8 (id, subject_id, predicate, object_id, object_value, text, kind,
+      origin, confidence, evidence_count, valid_from, invalid_at, superseded_by, recorded_at,
+      last_observed_at)
+    SELECT id, subject_id, predicate, object_id, object_value, text, kind,
+      origin, confidence, evidence_count, valid_from, invalid_at, NULL, recorded_at,
+      last_observed_at
+    FROM statements;
+
+    DROP TABLE statements;
+    ALTER TABLE statements_m8 RENAME TO statements;
+
+    INSERT INTO statement_sources (statement_id, episode_id)
+      SELECT statement_id, episode_id FROM _m8_sources;
+    DROP TABLE _m8_sources;
+    UPDATE statements SET superseded_by =
+      (SELECT m.superseded_by FROM _m8_superseded m WHERE m.id = statements.id)
+      WHERE id IN (SELECT id FROM _m8_superseded);
+    DROP TABLE _m8_superseded;
+
+    CREATE INDEX statements_subject ON statements(subject_id, kind);
+    CREATE INDEX statements_object ON statements(object_id) WHERE object_id IS NOT NULL;
+    CREATE INDEX statements_superseded_by ON statements(superseded_by)
+      WHERE superseded_by IS NOT NULL;
+    CREATE INDEX statements_kind ON statements(kind, origin, last_observed_at);
+
+    CREATE TRIGGER statements_fts_insert AFTER INSERT ON statements BEGIN
+      INSERT INTO statements_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER statements_fts_delete AFTER DELETE ON statements BEGIN
+      INSERT INTO statements_fts(statements_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;
+    CREATE TRIGGER statements_fts_update AFTER UPDATE OF text ON statements BEGIN
+      INSERT INTO statements_fts(statements_fts, rowid, text) VALUES ('delete', old.id, old.text);
+      INSERT INTO statements_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    INSERT INTO statements_fts(statements_fts) VALUES ('rebuild');
+    """,
 )
 """Ordered SQL scripts; the schema version after applying `MIGRATIONS[:n]` is `n`."""

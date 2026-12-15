@@ -315,6 +315,29 @@ class GraphStore(Protocol):
         many changed."""
         ...
 
+    async def update_derived_statement(
+        self,
+        statement_id: int,
+        *,
+        valid_from: datetime | None,
+        invalid_at: datetime | None,
+        last_observed_at: datetime,
+        confidence: float,
+        evidence_count: int,
+        episode_ids: Iterable[int],
+    ) -> Statement:
+        """Set a code-derived statement (focus, inferred interest) to exactly these
+        dates, confidence, evidence count and sources; text, kind and supersession
+        are untouched."""
+        ...
+
+    async def delete_derived_statements(self, statement_ids: Iterable[int]) -> int:
+        """Delete code-derived statements the log no longer supports, with their
+        sources and vectors but not their episodes, and any entity of theirs that
+        no statement or observation refers to any more; returns how many
+        statements existed."""
+        ...
+
     async def statements_recorded_since(
         self,
         since: datetime,

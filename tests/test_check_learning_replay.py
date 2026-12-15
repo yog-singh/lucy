@@ -106,3 +106,50 @@ def test_score_counts_matches_misses_and_spurious() -> None:
     assert (totals["expected"], totals["matched"], totals["missed"]) == (3, 2, 1)
     assert totals["kind_wrong"] == 1 and totals["extra"] == 1
     assert (totals["nothing_turns"], totals["nothing_ok"], totals["spurious"]) == (2, 1, 1)
+
+
+def test_focus_summary_lists_lapsed_and_current_periods(capsys) -> None:
+    from learning_replay import focus_summary, print_report  # noqa: E402
+
+    from lucy.memory.focus import FocusSyncResult, infer
+    from lucy.memory.models import Entity, Observation, ObservationType
+
+    def ob(i: int, day: float, conv: float | None = None) -> Observation:
+        at = T0 + timedelta(days=day)
+        return Observation(
+            id=i,
+            type=ObservationType.ASKED_ABOUT,
+            topic_id=5,
+            note="Asked about kites",
+            turn_id=f"t{i}",
+            observed_at=at,
+            conversation_start=at if conv is None else T0 + timedelta(days=conv),
+            recorded_at=at,
+            sources=[i],
+        )
+
+    log = [ob(1, 0, 0), ob(2, 0.01, 0), ob(3, 1), ob(4, 40, 40), ob(5, 40.01, 40), ob(6, 41)]
+    now = T0 + timedelta(days=42)
+    kite = Entity(id=5, type="topic", name="Kite flying", created_at=T0, updated_at=T0)
+    summary = focus_summary(FocusSyncResult(now=now, states=infer(log, {}, now)), [kite])
+    assert (summary["periods"], summary["current"], summary["interests"]) == (
+        2,
+        1,
+        1,
+    )  # T0 is a Sunday: three ISO weeks
+    first, second = summary["topics"][0]["periods"]
+    assert first["end"] != "current" and second["end"] == "current"
+    assert (first["observations"], first["turns"], first["conversations"]) == (3, 3, 2)
+    report = dict(
+        label="x",
+        model="m",
+        turns=dict(user_turns=0, extracted=0, skipped={}, failures=0, aborted=None),
+        timing=dict(total_s=0, per_turn_mean=None, per_turn_median=None, per_turn_max=None),
+        statements=dict(total=0, current=0, by_kind={}, by_origin={}),
+        entities=dict(total=0, by_type={}),
+        dropped=0,
+        focus=summary,
+    )
+    print_report(report)
+    out = capsys.readouterr().out
+    assert "focus: 2 period(s) (1 current)" in out and "Kite flying" in out

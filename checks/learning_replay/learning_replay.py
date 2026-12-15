@@ -12,8 +12,9 @@ usage (from the repo root):
 `lucy memory rebuild` does, removes the turns labelled `test`, re-extracts every
 turn with the project's `Extractor` (the same wiring as the app's extraction job,
 including the conversation gap of the config and so the observation pass of ADR
-0030) and writes `LABEL/report.json`, with the observations counted by type and
-the topics with the most observations. The real database is never written.
+0030) and writes `LABEL/report.json`, with the observations counted by type,
+the topics with the most observations, and the focus periods (current and
+lapsed) and interests the rule finds as of today. The real database is never written.
 See checks/README.md, section `learning_replay`, and ADR 0030 section 9.
 """
 
@@ -393,8 +394,12 @@ async def replay(args: argparse.Namespace) -> int:
         print("maintenance (lucy memory work --maintenance) on the copy:")
         await run_maintenance(settings)
 
+    from lucy.memory.focus import sync_focus
+
     graph = SQLiteGraphStore(db, embedder, clock=clock)
     try:
+        # Focus and interest as of today (the job does this after each pass and daily).
+        synced = await sync_focus(graph, now=datetime.now(UTC))
         statements = await graph.list_statements(current_only=False)
         entities = await graph.list_entities()
         observed = await graph.list_observations()
@@ -445,6 +450,7 @@ async def replay(args: argparse.Namespace) -> int:
         entities=dict(total=len(entities), by_type=dict(Counter(e.type for e in entities))),
         dropped=sum(len(r.get("dropped", [])) for r in run["rows"]),
         observations=observation_summary(observed, entities, run["passes"]),
+        focus=focus_summary(synced, entities),
         gold=scored,
         rows=run["rows"],
     )
@@ -494,6 +500,56 @@ def observation_summary(observed, entities, passes: dict, top: int = 25) -> dict
     )
 
 
+def focus_summary(synced, entities) -> dict:
+    """Focus periods (current and lapsed) and interests per topic, with the counts
+    behind them. A replay runs long after most of the log, so most periods have
+    lapsed by now: they are what shows whether the rule fires on real data."""
+    names = {e.id: e.name for e in entities}
+
+    def day(value) -> str | None:
+        return None if value is None else value.isoformat(timespec="minutes")
+
+    topics = []
+    for topic_id, state in sorted(synced.states.items()):
+        if not state.periods:
+            continue
+        interest = state.interest
+        topics.append(
+            dict(
+                topic=names.get(topic_id, f"#{topic_id}"),
+                observations=state.observations,
+                periods=[
+                    dict(
+                        start=day(p.start),
+                        end=day(p.end) or "current",
+                        observations=len(p.observations),
+                        turns=p.turns,
+                        conversations=p.conversations,
+                        weeks=len(p.weeks),
+                    )
+                    for p in state.periods
+                ],
+                interest=None
+                if interest is None
+                else dict(
+                    start=day(interest.start),
+                    reason=interest.reason,
+                    weeks=interest.weeks,
+                    periods=interest.periods,
+                    observations=len(interest.observations),
+                ),
+            )
+        )
+    periods = [p for t in topics for p in t["periods"]]
+    return dict(
+        topics_counted=len(synced.states),
+        periods=len(periods),
+        current=sum(p["end"] == "current" for p in periods),
+        interests=sum(t["interest"] is not None for t in topics),
+        topics=topics,
+    )
+
+
 def print_report(report: dict) -> None:
     t, timing, st, en = report["turns"], report["timing"], report["statements"], report["entities"]
     print(f"\n== {report['label']}: {report['model']}")
@@ -525,6 +581,27 @@ def print_report(report: dict) -> None:
                 f"  {t['name']} ({t['type']}): {t['observations']}, {t['turns']},"
                 f" {t['conversations']}  {t['by_type']}"
             )
+    fo = report.get("focus")
+    if fo:
+        print(
+            f"focus: {fo['periods']} period(s) ({fo['current']} current) over"
+            f" {len(fo['topics'])} topic(s) of {fo['topics_counted']} counted;"
+            f" {fo['interests']} interest(s)"
+        )
+        for topic in fo["topics"]:
+            interest = topic["interest"]
+            extra = (
+                f"; INTEREST from {interest['start']} ({interest['reason']},"
+                f" {interest['weeks']} weeks, {interest['periods']} periods)"
+                if interest
+                else ""
+            )
+            print(f"  {topic['topic']}: {topic['observations']} counting observation(s){extra}")
+            for p in topic["periods"]:
+                print(
+                    f"      {p['start']} to {p['end']}: {p['observations']} obs,"
+                    f" {p['turns']} turns, {p['conversations']} conversations, {p['weeks']} weeks"
+                )
     if t.get("aborted"):
         print(f"STOPPED EARLY: {t['aborted']} (the totals cover only the turns before it)")
     gold = report.get("gold")

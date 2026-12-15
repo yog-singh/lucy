@@ -1,7 +1,7 @@
 # 0030: Learn from behaviour on the local model, and send the hosted chat model only what the conversation needs
 
 Date: 2026-12-14
-Status: Accepted (stages 1 and 2 of 6 built 2026-12-14; the gold set is not labelled and the whole log has not been replayed)
+Status: Accepted (stages 1 and 2 of 6 built 2026-12-14, stage 3 on 2026-12-15; the gold set is not labelled and the whole log has not been replayed)
 
 ## Context
 
@@ -83,6 +83,14 @@ Starting rules, enforced in code and to be tuned on the replay (section 9):
 - A topic becomes a **focus** when it has observations in at least 3 turns across at least 2 conversations within 7 days. Observations on a narrower topic count for the broader one.
 - A focus becomes an **interest** when the topic was a focus in 3 different calendar weeks, or became a focus again twice after lapsing.
 - The model proposes topics and types; it never creates a focus or an interest itself. The rule that a stated statement outranks an inferred one holds.
+
+As built (2026-12-15):
+
+- A focus lapses 14 days after its last counting observation. The ADR did not give this value.
+- Calendar weeks are ISO weeks of the UTC date.
+- A focus or inferred interest that its evidence no longer supports (observations forgotten, a link removed, a rebuild) is deleted, not closed, so the graph is what it would be had those observations never existed. A topic entity left with nothing referring to it is deleted too.
+- Everyday look-ups through Lucy's tools (the time, the date, the weather, the calendar, email, reminders, timers, alarms) and questions about the user or about Lucy are kept out of topics by a stop-list in code; the observation is kept without a topic.
+- Extraction writes stated interests and opinions, each with the user as subject and its subject as an object entity. A later opinion on the same subject supersedes the earlier one by a rule in code, without asking the model.
 
 ### 5. What the hosted chat model is sent
 
