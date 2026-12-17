@@ -49,7 +49,9 @@ LATEST_TABLES = {
     "reminders",
     "observations",
     "observation_sources",
-    "sqlite_sequence",  # kept by SQLite for the AUTOINCREMENT of reminders
+    "suggestions",
+    "suggestion_statements",
+    "sqlite_sequence",  # kept by SQLite for AUTOINCREMENT (reminders, suggestions)
     *(
         f"{t}_fts{s}"
         for t in ("statements", "entities")
@@ -185,7 +187,7 @@ async def test_fresh_database_gets_latest_schema(tmp_path: Path) -> None:
     path = tmp_path / "lucy.db"
     async with SQLiteMemoryStore(path):
         pass
-    assert _version(path) == len(migrations.MIGRATIONS) == 9
+    assert _version(path) == len(migrations.MIGRATIONS) == 11
     assert _tables(path) == LATEST_TABLES
 
 

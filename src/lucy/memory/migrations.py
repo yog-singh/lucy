@@ -316,5 +316,58 @@ MIGRATIONS: Final[tuple[str, ...]] = (
       CHECK (sensitivity IS NULL OR sensitivity IN ('none', 'health', 'money', 'relationships'));
     CREATE INDEX statements_unclassified ON statements(id) WHERE sensitivity IS NULL;
     """,
+    # 10: suggestions (ADR 0030 section 6, lucy.core.suggestions): what Lucy brings up
+    # herself. `kind` already allows 'question' (section 7) so that stage needs no
+    # table rebuild. A suggestion rests on statements: deleting any of them (forget,
+    # reset, a focus that lost its evidence) deletes the suggestion, by trigger, so
+    # no path that deletes statements can leave one behind. Deleting its topic
+    # entity deletes it too. A claim is `claimed_by`/`claimed_at` on a pending row.
+    """
+    CREATE TABLE suggestions (
+      id                INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind              TEXT NOT NULL DEFAULT 'suggestion'
+                        CHECK (kind IN ('suggestion', 'question')),
+      text              TEXT NOT NULL CHECK (text <> ''),
+      topic_id          INTEGER REFERENCES entities(id) ON DELETE CASCADE,
+      trigger_type      TEXT NOT NULL CHECK (trigger_type IN ('conversation_start', 'on_date')),
+      not_before        TEXT,                   -- local date YYYY-MM-DD (on_date)
+      expires_at        TEXT NOT NULL,          -- ISO 8601 UTC, fixed width
+      status            TEXT NOT NULL CHECK (status IN
+                          ('pending', 'delivered', 'expired', 'suppressed', 'dropped')),
+      created_at        TEXT NOT NULL,
+      updated_at        TEXT NOT NULL,
+      claimed_by        TEXT,
+      claimed_at        TEXT,
+      delivered_at      TEXT,
+      delivered_session TEXT,
+      delivered_turn    TEXT,
+      CHECK (trigger_type <> 'on_date' OR not_before IS NOT NULL)
+    );
+    CREATE INDEX suggestions_status ON suggestions(status, expires_at);
+    CREATE INDEX suggestions_delivered ON suggestions(delivered_at)
+      WHERE delivered_at IS NOT NULL;
+    CREATE INDEX suggestions_topic ON suggestions(topic_id) WHERE topic_id IS NOT NULL;
+
+    CREATE TABLE suggestion_statements (
+      suggestion_id INTEGER NOT NULL REFERENCES suggestions(id) ON DELETE CASCADE,
+      statement_id  INTEGER NOT NULL,
+      PRIMARY KEY (suggestion_id, statement_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX suggestion_statements_statement
+      ON suggestion_statements(statement_id, suggestion_id);
+
+    CREATE TRIGGER suggestions_forget AFTER DELETE ON statements BEGIN
+      DELETE FROM suggestions WHERE id IN
+        (SELECT suggestion_id FROM suggestion_statements WHERE statement_id = old.id);
+    END;
+    """,
+    # 11: how the user took a delivered suggestion or question (ADR 0030 section 8,
+    # lucy.memory.feedback): answered, ignored, declined or interrupted, recorded in
+    # code once and never changed. NULL until recorded (and for undelivered rows).
+    """
+    ALTER TABLE suggestions ADD COLUMN reaction TEXT
+      CHECK (reaction IS NULL OR reaction IN ('answered', 'ignored', 'declined', 'interrupted'));
+    ALTER TABLE suggestions ADD COLUMN reacted_at TEXT;
+    """,
 )
 """Ordered SQL scripts; the schema version after applying `MIGRATIONS[:n]` is `n`."""

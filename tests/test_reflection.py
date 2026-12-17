@@ -43,6 +43,7 @@ from lucy.memory.reflection import (
 from lucy.memory.sensitivity import SENSITIVITY_JOB
 from lucy.memory.sqlite_jobs import SQLiteJobStore
 from lucy.memory.sqlite_store import SQLiteMemoryStore
+from lucy.memory.suggesting import SUGGEST_JOB
 from lucy.prompts import load_prompt
 from tests.fakes import FakeLLM, Raise
 from tests.graph_support import T0, Clock, HashingEmbedder, log, new
@@ -937,6 +938,7 @@ async def test_reflection_is_scheduled_after_merging_and_before_summaries(
             FOCUS_JOB,
             REFLECT_JOB,
             SENSITIVITY_JOB,
+            SUGGEST_JOB,
             SUMMARIES_JOB,
             PROFILE_JOB,
         ]
@@ -944,7 +946,7 @@ async def test_reflection_is_scheduled_after_merging_and_before_summaries(
         assert reflect.dedupe_key == REFLECT_JOB
         again = await schedule_maintenance(jobs, graph, now=T0 + DAY)
         assert again[3].id == reflect.id  # still pending: not duplicated
-        assert len({j.id for j in again}) == 7
+        assert len({j.id for j in again}) == 8
         assert json.dumps([j.kind for j in again]) == json.dumps([j.kind for j in first])
 
 

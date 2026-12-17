@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import string
 import tomllib
+from datetime import time as dt_time
 from pathlib import Path, PurePath
 from typing import Any, ClassVar, Final, Literal, NamedTuple, Self
 from urllib.parse import urlsplit
@@ -1102,6 +1103,53 @@ class PeopleSettings(BaseModel):
         return self
 
 
+class SuggestionsSettings(BaseModel):
+    """Bringing things up (ADR 0030 section 6): suggestions written on the local model
+    by the daily maintenance pass and said at the start of a conversation.
+
+    Off by default; the user switches it on. Off, nothing is written or said."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = False
+    per_day: int = Field(default=1, ge=0, le=1)
+    """At most this many unprompted items a local calendar day (reminders do not
+    count). At most 1 for now; 0 writes suggestions but never says them."""
+    quiet_start: str = "22:00"
+    """Local time from which nothing is suggested ("HH:MM")."""
+    quiet_end: str = "08:00"
+    """Local time until which nothing is suggested; equal to `quiet_start`: no quiet hours."""
+    cooloff_days: float = Field(default=7, ge=0)
+    """No new suggestion or question on a topic that had one delivered this many days
+    ago or less. Doubled after each ignored, declined or interrupted item on the
+    topic in a row (ADR 0030 section 8), up to `max_cooloff_days`."""
+    max_cooloff_days: float = Field(default=56, ge=0)
+    questions_per_week: int = Field(default=2, ge=0)
+    """At most this many questions (ADR 0030 section 7) delivered in any 7 days; they
+    share the daily slot with suggestions. 0: no questions are written or asked."""
+    question_repeat_days: float = Field(default=30, ge=0)
+    """Never ask again about a topic or statement asked about this many days ago or less."""
+    reaction_window_minutes: float = Field(default=2, gt=0)
+    """A user turn this soon after an item was said is its answer; none means ignored."""
+    pause_after: int = Field(default=3, ge=0)
+    """This many items of one kind in a row ignored, declined or interrupted pause
+    that kind for `pause_days` (0: never pause)."""
+    pause_days: float = Field(default=14, ge=0)
+
+    @field_validator("quiet_start", "quiet_end")
+    @classmethod
+    def _clock_time(cls, value: str) -> str:
+        try:
+            dt_time.fromisoformat(value)
+        except ValueError:
+            raise ValueError(f"{value!r} is not a time of day like '22:00'") from None
+        return value
+
+    @property
+    def quiet(self) -> tuple[dt_time, dt_time]:
+        return dt_time.fromisoformat(self.quiet_start), dt_time.fromisoformat(self.quiet_end)
+
+
 DEFAULT_MEMORY: Final = AdapterConfig(adapter="sqlite", options={"path": "data/lucy.db"})
 """The memory store used when the settings have no `[memory]` section."""
 
@@ -1129,6 +1177,7 @@ class Settings(BaseModel):
     speakers: SpeakersSettings = Field(default_factory=SpeakersSettings)
     vision: VisionSettings = Field(default_factory=VisionSettings)
     people: PeopleSettings = Field(default_factory=PeopleSettings)
+    suggestions: SuggestionsSettings = Field(default_factory=SuggestionsSettings)
 
     @model_validator(mode="after")
     def _check_vision(self) -> Self:

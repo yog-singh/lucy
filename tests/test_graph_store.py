@@ -81,7 +81,7 @@ def count(path: Path, table: str) -> int:
 
 
 async def test_fresh_database_has_graph_schema_and_user(graph: SQLiteGraphStore, path: Path):
-    assert query(path, "PRAGMA user_version")[0][0] == len(migrations.MIGRATIONS) == 9
+    assert query(path, "PRAGMA user_version")[0][0] == len(migrations.MIGRATIONS) == 11
     user = await graph.user_entity()
     assert (user.id, user.type, user.name, user.aliases, user.summary) == (
         USER_ENTITY_ID,
