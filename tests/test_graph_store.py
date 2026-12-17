@@ -81,7 +81,7 @@ def count(path: Path, table: str) -> int:
 
 
 async def test_fresh_database_has_graph_schema_and_user(graph: SQLiteGraphStore, path: Path):
-    assert query(path, "PRAGMA user_version")[0][0] == len(migrations.MIGRATIONS) == 8
+    assert query(path, "PRAGMA user_version")[0][0] == len(migrations.MIGRATIONS) == 9
     user = await graph.user_entity()
     assert (user.id, user.type, user.name, user.aliases, user.summary) == (
         USER_ENTITY_ID,
@@ -127,6 +127,34 @@ async def test_migration_3_to_4_preserves_episodes_traces_and_jobs(path: Path, c
         assert job is not None and job.kind == "extract" and job.payload == {"n": 1}
 
 
+async def test_migration_8_to_9_adds_sensitivity_and_leaves_existing_rows_unclassified(
+    path: Path, clock: Clock
+):
+    async with aiosqlite.connect(path, autocommit=True) as conn:
+        assert await apply_migrations(conn, migrations.MIGRATIONS[:8]) == 8
+        ts = "2026-11-12T09:00:00.000000+00:00"
+        await conn.execute(
+            "INSERT INTO statements (subject_id, predicate, text, kind, origin, confidence,"
+            " recorded_at, last_observed_at) VALUES (1, 'has', 'User has a kite', 'fact',"
+            " 'stated', 0.9, ?, ?)",
+            (ts, ts),
+        )
+    before = query(path, "SELECT id, text, kind, confidence FROM statements")
+
+    async with SQLiteGraphStore(path, HashingEmbedder(), clock=clock) as graph:
+        assert query(path, "PRAGMA user_version")[0][0] == len(migrations.MIGRATIONS)
+        assert query(path, "SELECT id, text, kind, confidence FROM statements") == before
+        [old] = await graph.list_statements()
+        assert old.sensitivity is None
+        assert await graph.count_unclassified() == 1
+        assert [s.id for s in await graph.unclassified_statements(10)] == [old.id]
+        stats = await graph.stats()
+        assert stats.current_unclassified == 1 and stats.current_by_sensitivity == {}
+        with pytest.raises(sqlite3.IntegrityError):
+            with sqlite3.connect(path) as raw:
+                raw.execute("UPDATE statements SET sensitivity = 'bogus' WHERE id = ?", (old.id,))
+
+
 async def test_migration_7_to_8_keeps_statements_sources_and_observations(path: Path, clock: Clock):
     from lucy.memory.models import NewObservation, ObservationType
     from lucy.memory.vector_index import load_vec
@@ -134,6 +162,9 @@ async def test_migration_7_to_8_keeps_statements_sources_and_observations(path: 
     conn = await aiosqlite.connect(path, autocommit=True)
     await conn.execute("PRAGMA foreign_keys = ON")
     assert await apply_migrations(conn, migrations.MIGRATIONS[:7]) == 7
+    # Today's store code writes the column migration 9 adds; migration 8 rebuilds
+    # the table without it and migration 9 adds it back, empty.
+    await conn.execute("ALTER TABLE statements ADD COLUMN sensitivity TEXT")
     await load_vec(conn)
     old = SQLiteGraphStore(path, HashingEmbedder(), clock=clock)
     old._conn = conn  # stay on version 7
@@ -170,7 +201,7 @@ async def test_migration_7_to_8_keeps_statements_sources_and_observations(path: 
     assert query(path, "PRAGMA user_version")[0][0] == 7
 
     async with SQLiteGraphStore(path, HashingEmbedder(), clock=clock) as graph:
-        assert query(path, "PRAGMA user_version")[0][0] == 8
+        assert query(path, "PRAGMA user_version")[0][0] == len(migrations.MIGRATIONS)
         assert {t: query(path, f"SELECT * FROM {t} ORDER BY 1, 2") for t in tables} == before
         assert await vector_ids(graph, "statements") == vectors
         assert query(path, "PRAGMA foreign_key_check") == []

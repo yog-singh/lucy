@@ -828,7 +828,11 @@ class Reconciler:
             )
         confidence = self.policy.reinforced(target.confidence, target.origin)
         statement = await self._graph.reinforce(
-            target.id, episodes, confidence=confidence, observed_at=new.observed_at
+            target.id,
+            episodes,
+            confidence=confidence,
+            observed_at=new.observed_at,
+            sensitivity=new.sensitivity,
         )
         return ReconcileResult(
             Outcome.REINFORCE, statement, target.id, asked_model=True, reason=reason

@@ -38,6 +38,7 @@ def cand(
     origin: str = "stated",
     valid_from: str | None = None,
     valid_until: str | None = None,
+    sensitivity: str | None = "none",
 ) -> dict[str, Any]:
     """One candidate statement as the extraction model would write it."""
     return {
@@ -50,6 +51,7 @@ def cand(
         "origin": origin,
         "valid_from": valid_from,
         "valid_until": valid_until,
+        "sensitivity": sensitivity,
     }
 
 

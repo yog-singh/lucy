@@ -101,7 +101,7 @@ from lucy.core.reminders import REMINDER_TIMER, ReminderService, TimerHandler
 from lucy.core.residency import Residency
 from lucy.core.toolsets import META_TOOL, ToolGroup, ToolSelector, keyword_words
 from lucy.core.trace import TurnTrace
-from lucy.core.types import MemoryContext, Risk, ToolSpec, TTSCaps
+from lucy.core.types import MemoryContext, MemoryMode, Risk, ToolSpec, TTSCaps
 from lucy.core.workspace import SPEAKERS, Workspace
 from lucy.memory.decay import DecayPolicy
 from lucy.memory.extraction import (
@@ -119,6 +119,7 @@ from lucy.memory.maintenance import (
     MERGE_JOB,
     PROFILE_JOB,
     REEMBED_JOB,
+    SENSITIVITY_JOB,
     SUMMARIES_JOB,
     decay_handler,
     focus_handler,
@@ -126,7 +127,9 @@ from lucy.memory.maintenance import (
     profile_handler,
     reembed_handler,
     request_profile,
+    request_sensitivity,
     schedule_maintenance,
+    sensitivity_handler,
     summaries_handler,
 )
 from lucy.memory.observing import Observer
@@ -134,7 +137,8 @@ from lucy.memory.policy import FocusPolicy
 from lucy.memory.profile import ProfileWriter
 from lucy.memory.reconcile import Reconciler
 from lucy.memory.reflection import REFLECT_JOB, Reflector, reflection_handler
-from lucy.memory.retrieval import Retriever
+from lucy.memory.retrieval import Retriever, retrieval_options
+from lucy.memory.sensitivity import Floor, word_lists
 from lucy.memory.sqlite_jobs import SQLiteJobStore
 from lucy.memory.sqlite_reminders import SQLiteReminderStore
 from lucy.memory.sqlite_store import SQLiteMemoryStore
@@ -372,8 +376,9 @@ class _GuardedRetriever:
     """Retrieval that cannot fail or stall a turn.
 
     The full retrieval gets `timeout` seconds; on failure or timeout the turn
-    gets the profile and instructions alone (another `timeout`), and failing
-    that an empty context. Cancellation (an interrupted turn) propagates.
+    gets the profile (or the core) and instructions alone (`Retriever.base`,
+    another `timeout`), and failing that an empty context. Cancellation (an
+    interrupted turn) propagates.
     """
 
     def __init__(self, retriever: Retriever, graph: SQLiteGraphStore, timeout: float) -> None:
@@ -381,10 +386,12 @@ class _GuardedRetriever:
         self._graph = graph
         self._timeout = timeout
 
-    async def retrieve(self, query: str, budget: int) -> MemoryContext:
+    async def retrieve(
+        self, query: str, budget: int, *, earlier: str | None = None
+    ) -> MemoryContext:
         try:
             async with asyncio.timeout(self._timeout):
-                return await self._retriever.retrieve(query, budget)
+                return await self._retriever.retrieve(query, budget, earlier=earlier)
         except Exception as exc:
             logger.warning(
                 "memory retrieval failed (%s); answering with the profile and instructions only",
@@ -392,17 +399,12 @@ class _GuardedRetriever:
             )
         try:
             async with asyncio.timeout(self._timeout):
-                profile = await self._graph.current_profile()
-                instructions = await self._graph.active_instructions()
+                return await self._retriever.base()
         except Exception as exc:
             logger.warning(
                 "memory unavailable (%s); answering without it", _describe(exc, self._timeout)
             )
-            return MemoryContext()
-        return MemoryContext(
-            profile=profile.content if profile else "",
-            instructions=[s.text for s in instructions],
-        )
+            return MemoryContext(mode=self._retriever.mode)
 
 
 class _FallbackTraces:
@@ -566,6 +568,11 @@ class LucyApp:
     def learning_active(self) -> bool:
         """Whether the learning loop is wired in (graph, retrieval and jobs)."""
         return self._learning_off is None
+
+    @property
+    def memory_mode(self) -> MemoryMode:
+        """What memory a chat prompt carries (`Settings.memory_mode`)."""
+        return self.settings.memory_mode
 
     @property
     def learning_off_reason(self) -> str | None:
@@ -787,6 +794,7 @@ class LucyApp:
                 tool_groups=tool_groups(self.settings, self._tools),
                 people=people_policy(self.settings),
                 guest_tools=self.settings.people.guest_tools,
+                conversation_gap=timedelta(minutes=self.settings.learning.conversation_gap_minutes),
                 learn=self.learn,
             )
             self._run_task = asyncio.create_task(self._orchestrator.run(), name="lucy-orchestrator")
@@ -799,9 +807,11 @@ class LucyApp:
             await self.stop()
             raise
         logger.info(
-            "Lucy started (LLM roles: %s; memory learning: %s; tools: %s; model residency: %s)",
+            "Lucy started (LLM roles: %s; memory learning: %s; memory sent: %s;"
+            " tools: %s; model residency: %s)",
             ", ".join(self._gateway.roles()),
             "active" if self.learning_active else f"off, {self._learning_off}",
+            self.memory_mode,
             ", ".join(tool.name for tool in self._tools) or "none",
             self._residency_summary(),
         )
@@ -913,7 +923,11 @@ class LucyApp:
             await graph.stats()  # connects, loads sqlite-vec, migrates
             jobs = self._jobs = SQLiteJobStore(memory.path)
             await jobs.counts()
-            retrieval = self.settings.retrieval.model_dump(exclude_none=True)
+            retrieval = retrieval_options(
+                self.memory_mode,
+                self.settings.retrieval.model_dump(exclude_none=True, exclude={"relevant"}),
+                self.settings.retrieval.relevant.model_dump(exclude_none=True),
+            )
             self._retriever = Retriever(graph, embedder, clock=self._clock, **retrieval)
             self._handlers = self._build_handlers(gateway, graph, jobs)
             requeued = await jobs.requeue_unhandled(self._handlers)
@@ -984,13 +998,14 @@ class LucyApp:
                 reconciler=reconciler,
                 conversation_gap=gap,
                 observer=observer,
+                sensitivity_floor=self._floor(),
             ),
             jobs,
             max_turns=self.settings.learning.extract_max_turns,
             transient_errors=TRANSIENT_JOB_ERRORS,
         )
         return {
-            EXTRACT_JOB_KIND: self._then_refresh_profile(extract, jobs),
+            EXTRACT_JOB_KIND: self._then_refresh_profile(extract, jobs, graph),
             DECAY_JOB: decay_handler(graph, policy=self._decay_policy(), clock=clock),
             FOCUS_JOB: focus_handler(graph, policy=focus, clock=clock),
             PROFILE_JOB: profile_handler(ProfileWriter(gateway, graph, clock=clock), graph=graph),
@@ -998,11 +1013,19 @@ class LucyApp:
             MERGE_JOB: merge_handler(gateway, graph, role="summary"),
             REFLECT_JOB: reflection_handler(Reflector(graph, gateway, reconciler, clock=clock)),
             REEMBED_JOB: reembed_handler(graph, jobs),
+            SENSITIVITY_JOB: sensitivity_handler(gateway, graph, jobs, words=self._floor()),
         }
 
-    def _then_refresh_profile(self, extract: Handler, jobs: SQLiteJobStore) -> Handler:
-        """`extract`, then a profile rewrite request once the extraction backlog has
-        drained (see the module docstring)."""
+    def _floor(self) -> Floor:
+        """The sensitivity keyword floor, with `[learning] sensitive_words` applied."""
+        return Floor(word_lists(self.settings.learning.sensitive_words))
+
+    def _then_refresh_profile(
+        self, extract: Handler, jobs: SQLiteJobStore, graph: SQLiteGraphStore
+    ) -> Handler:
+        """`extract`, then a profile rewrite request and (if anything is unclassified)
+        the sensitivity backfill once the extraction backlog has drained (see the
+        module docstring)."""
 
         async def run(job: Job) -> None:
             await extract(job)
@@ -1010,6 +1033,7 @@ class LucyApp:
             if any(j.kind == EXTRACT_JOB_KIND for j in waiting):
                 return  # more extraction follows; the last one requests the rewrite
             await request_profile(jobs, delay=self._profile_delay)
+            await request_sensitivity(jobs, graph)
 
         return run
 

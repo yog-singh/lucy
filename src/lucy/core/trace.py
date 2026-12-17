@@ -12,7 +12,58 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from lucy.core.context import SectionReport
 from lucy.core.presence import Presence
-from lucy.core.types import FinishReason, Message
+from lucy.core.types import FinishReason, MemoryContext, MemoryMode, Message
+
+
+class SentStatement(BaseModel):
+    """A retrieved statement put in the chat prompt: its id (None when the memory
+    adapter gave no ids) and the line as sent."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: int | None
+    text: str
+    #: Its sensitivity tag; None when not classified (or not known).
+    sensitivity: str | None = None
+
+
+class SentMemory(BaseModel):
+    """What memory a turn's chat prompt carried (ADR 0030, section 5), so what left
+    the machine can be reviewed: the memory mode and the retrieved statements that
+    fitted the memories section, each with its sensitivity tag. `withheld` are the
+    ids of statements the sensitivity gate kept out (no text); `follow_up` says
+    the query included the user's previous message. The profile (or core) and
+    the standing instructions are in the steps' messages."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: MemoryMode
+    statements: list[SentStatement] = Field(default_factory=list)
+    withheld: list[int] = Field(default_factory=list)
+    follow_up: bool = False
+
+
+def sent_memory(memory: MemoryContext, report: list[SectionReport]) -> SentMemory:
+    """The `SentMemory` of a prompt built from `memory` with section `report`: the
+    first statements, as many as the memories section included."""
+    included = next((r.included for r in report if r.name == "memories"), 0)
+    ids: list[int | None] = list(memory.statement_ids)
+    if len(ids) != len(memory.statements):
+        ids = [None] * len(memory.statements)
+    tags: list[str | None] = list(memory.statement_sensitivities)
+    if len(tags) != len(memory.statements):
+        tags = [None] * len(memory.statements)
+    rows = [
+        (i, t.strip(), tag)
+        for i, t, tag in zip(ids, memory.statements, tags, strict=True)
+        if t.strip()
+    ]
+    return SentMemory(
+        mode=memory.mode,
+        statements=[SentStatement(id=i, text=t, sensitivity=tag) for i, t, tag in rows[:included]],
+        withheld=list(memory.withheld_ids),
+        follow_up=memory.follow_up,
+    )
 
 
 class StepFallback(BaseModel):
@@ -65,6 +116,8 @@ class TurnTrace(BaseModel):
     `context` is the `ContextBuilder` report (empty if the turn failed before
     the context was built). `error` is set when `outcome` is "error".
     `presence` is who the turn was with, with `[people]` enabled (ADR 0027).
+    `memory` is what memory the prompt carried; None when the turn asked memory
+    for nothing (a guest's turn) or failed before the context was built.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -76,5 +129,6 @@ class TurnTrace(BaseModel):
     steps: list[StepTrace] = Field(default_factory=list)
     context: list[SectionReport] = Field(default_factory=list)
     presence: Presence | None = None
+    memory: SentMemory | None = None
     outcome: Literal["completed", "interrupted", "error"]
     error: str | None = None

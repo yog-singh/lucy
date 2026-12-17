@@ -42,6 +42,27 @@ class StatementKind(StrEnum):
     """What the user thinks of a topic; stated only."""
 
 
+class Sensitivity(StrEnum):
+    """Whether a statement touches a private subject (ADR 0030, section 5). In the
+    `"relevant"` memory mode a statement tagged `HEALTH`, `MONEY` or
+    `RELATIONSHIPS`, or not yet classified (None), reaches the hosted chat model only
+    when the user's own words retrieve it directly."""
+
+    NONE = "none"
+    HEALTH = "health"
+    MONEY = "money"
+    RELATIONSHIPS = "relationships"
+
+
+_SENSITIVITY_RANK: Final[dict[Sensitivity | None, int]] = {Sensitivity.NONE: 0, None: 1}
+
+
+def stricter(a: Sensitivity | None, b: Sensitivity | None) -> Sensitivity | None:
+    """The more sensitive of two tags: a category over unclassified (None) over
+    `none`; `a` when both are categories."""
+    return a if _SENSITIVITY_RANK.get(a, 2) >= _SENSITIVITY_RANK.get(b, 2) else b
+
+
 class Origin(StrEnum):
     """Whether the user said it or Lucy concluded it."""
 
@@ -114,6 +135,8 @@ class NewStatement(_Model):
     valid_from: AwareDatetime | None = None
     invalid_at: AwareDatetime | None = None
     observed_at: AwareDatetime | None = None
+    #: None: not classified yet (a statement written by code; the backfill tags it).
+    sensitivity: Sensitivity | None = None
 
     @field_validator("valid_from", "invalid_at", "observed_at")
     @classmethod
@@ -166,6 +189,8 @@ class Statement(_Model):
     recorded_at: AwareDatetime
     last_observed_at: AwareDatetime
     sources: list[int] = Field(default_factory=list)
+    #: None: not classified yet (`lucy.memory.sensitivity`).
+    sensitivity: Sensitivity | None = None
 
     def is_current(self, at: datetime) -> bool:
         """True unless the statement stopped being true at or before `at`."""
@@ -325,6 +350,9 @@ class GraphStats(_Model):
     - `entities`: surviving entities (the user included); `entities_merged`:
       entities merged into another.
     - `observations`: every stored observation.
+    - `current_by_sensitivity`: current statements per sensitivity tag other than
+      `none` (tags with none are absent); `current_unclassified`: current
+      statements not yet classified.
     """
 
     episodes: int
@@ -336,3 +364,5 @@ class GraphStats(_Model):
     entities_merged: int
     profile_versions: int
     observations: int = 0
+    current_by_sensitivity: dict[Sensitivity, int] = Field(default_factory=dict)
+    current_unclassified: int = 0

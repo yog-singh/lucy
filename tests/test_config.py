@@ -9,6 +9,7 @@ from lucy.core.config import (
     LLMRoleConfig,
     LLMSettings,
     ResidencySettings,
+    RetrievalParams,
     RetrievalSettings,
     VoiceSettings,
     WakeSettings,
@@ -82,7 +83,9 @@ def test_loads_example() -> None:
         keyword_min_similarity=retrieval.KEYWORD_MIN_SIMILARITY,
         entity_min_similarity=retrieval.ENTITY_MIN_SIMILARITY,
         max_statements=retrieval.MAX_STATEMENTS,
+        relevant=RetrievalParams(**retrieval.RELEVANT_DEFAULTS),
     )
+    assert settings.context.memory is None  # follows where the chat model runs
     assert settings.stt == AdapterConfig(
         adapter="parakeet_mlx",
         options={"model": "mlx-community/parakeet-tdt-0.6b-v2", "cache_limit_mb": 256},
@@ -148,7 +151,9 @@ def test_minimal_settings(tmp_path: Path) -> None:
     assert settings.learning == LearningSettings()
     assert settings.learning.enabled
     assert settings.retrieval == RetrievalSettings()
-    assert settings.retrieval.model_dump(exclude_none=True) == {}  # the code's defaults apply
+    # The code's defaults apply, in both memory modes.
+    assert settings.retrieval.model_dump(exclude_none=True, exclude={"relevant"}) == {}
+    assert settings.retrieval.relevant.model_dump(exclude_none=True) == {}
     assert settings.learning.decay_grace_days is None
 
 
@@ -194,12 +199,17 @@ def test_retrieval_section(tmp_path: Path) -> None:
     path = tmp_path / "lucy.toml"
     path.write_text(
         '[llm.roles]\nchat = { adapter = "a" }\n\n[retrieval]\nvector_min_similarity = 0.5\n'
-        "max_statements = 12\n\n[learning]\ndecay_grace_days = 7\n"
+        "max_statements = 12\n\n[retrieval.relevant]\nmax_statements = 2\nmin_lift = 0.1\n\n"
+        "[learning]\ndecay_grace_days = 7\n"
     )
     settings = load_settings(path)
-    assert settings.retrieval.model_dump(exclude_none=True) == {
+    assert settings.retrieval.model_dump(exclude_none=True, exclude={"relevant"}) == {
         "vector_min_similarity": 0.5,
         "max_statements": 12,
+    }
+    assert settings.retrieval.relevant.model_dump(exclude_none=True) == {
+        "max_statements": 2,
+        "min_lift": 0.1,
     }
     assert settings.learning.decay_grace_days == 7
     assert settings.learning.decay_half_life_days is None

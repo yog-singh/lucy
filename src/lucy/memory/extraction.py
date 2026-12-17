@@ -129,6 +129,7 @@ from lucy.memory.models import (
     EpisodeRecord,
     NewStatement,
     Origin,
+    Sensitivity,
     StatementKind,
 )
 from lucy.memory.observing import ObservationReport, Observer
@@ -137,6 +138,7 @@ from lucy.memory.ports import GraphStore
 from lucy.memory.reconcile import Outcome, Reconciler, ReconcileResult
 from lucy.memory.request_guard import transcribed_request
 from lucy.memory.resolution import EntityResolver
+from lucy.memory.sensitivity import DEFAULT_FLOOR, Floor
 from lucy.memory.sqlite_jobs import SQLiteJobStore
 from lucy.prompts import load_prompt
 
@@ -219,6 +221,9 @@ class ExtractedStatement(BaseModel):
     origin: Literal["stated", "inferred"]
     valid_from: str | None = None
     valid_until: str | None = None
+    #: The model's tag (ADR 0030, section 5); None if it gave none (stored as
+    #: unclassified, then tagged by the backfill). The keyword floor may raise it.
+    sensitivity: Literal["none", "health", "money", "relationships"] | None = None
 
 
 class Extraction(BaseModel):
@@ -458,6 +463,7 @@ class Extractor:
         reconciler: Reconciler | None = None,
         conversation_gap: timedelta = timedelta(0),
         observer: Observer | None = None,
+        sensitivity_floor: Floor = DEFAULT_FLOOR,
     ) -> None:
         if conversation_gap < timedelta(0):
             raise ValueError("conversation_gap must not be negative")
@@ -470,6 +476,8 @@ class Extractor:
         self._clock = clock
         self.context_episodes = context_episodes
         self.max_text_chars = max_text_chars
+        #: Raises the model's sensitivity tag on obvious words (never lowers it).
+        self.sensitivity_floor = sensitivity_floor
         self.resolver = resolver or EntityResolver(
             graph, gateway, policy=self.policy, role=role, priority=priority
         )
@@ -874,6 +882,7 @@ class Extractor:
             resolved = await self.resolver.resolve(_clean(obj.name), obj.type, context=text)
             object_id = resolved.entity.id
         origin = Origin(candidate.origin)
+        tag = None if candidate.sensitivity is None else Sensitivity(candidate.sensitivity)
         return NewStatement(
             subject_id=subject.entity.id,
             predicate=_clean(candidate.predicate),
@@ -886,6 +895,7 @@ class Extractor:
             valid_from=_midnight(parse_date(candidate.valid_from, today=today)),
             invalid_at=_midnight(parse_date(candidate.valid_until, today=today)),
             observed_at=observed,
+            sensitivity=self.sensitivity_floor.raise_(text, tag),
         )
 
 

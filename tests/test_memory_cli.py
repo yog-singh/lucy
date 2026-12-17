@@ -194,6 +194,7 @@ async def test_status(prepared: Prepared, open_app) -> None:
     assert "Episodes: 9 (0 awaiting extraction)" in out
     assert "Statements: 3 current, 0 invalidated" in out
     assert "current by kind: fact 2, instruction 1" in out
+    assert "sensitivity: none tagged; 3 not classified yet" in out
     assert "Entities: 2\n" in out
     assert "Observations: 0\n" in out
     assert "Jobs: 1 pending, 0 running, 0 done, 1 failed" in out
@@ -267,6 +268,7 @@ async def test_why_shows_fields_and_sources(prepared: Prepared, open_app) -> Non
     assert f"object:     #{prepared.rex} Rex (animal)" in out
     assert "origin:     stated" in out and "confidence: 0.90 (1 observation)" in out
     assert "valid:      from unknown, current" in out
+    assert "sensitive:  not classified yet" in out
     assert "Learned from (1 episode):" in out
     assert "session 'a'] User: I have a dog called Rex." in out
     assert (await run(memory_cli.why, app, 999))[0] == 1

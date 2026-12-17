@@ -355,17 +355,26 @@ def _jobs(n: int) -> str:
     return f"{n} background job{'' if n == 1 else 's'}"
 
 
+#: How each memory mode (`[context] memory`) is described in the banner.
+MEMORY_MODE_WORDS: Final = {
+    "full": "Each prompt carries the whole profile.",
+    "relevant": "Each prompt carries your name, standing instructions and related memories only.",
+}
+
+
 def memory_banner(app: LucyApp) -> str:
-    """One line saying whether Lucy's memory is active, and whether it learns."""
+    """One line saying whether Lucy's memory is active, whether it learns, and what
+    each chat prompt carries (the memory mode)."""
+    mode = MEMORY_MODE_WORDS[app.memory_mode]
     if app.learning_active and not app.learn:
         return (
             "Memory: active, learning off for this session (--no-learn). Lucy uses what she"
-            " already knows; nothing said here is learned."
+            f" already knows; nothing said here is learned. {mode}"
         )
     if app.learning_active:
         return (
             "Memory: active. Lucy learns from the conversation in the background and"
-            " remembers across sessions (see `lucy memory --help`)."
+            f" remembers across sessions (see `lucy memory --help`). {mode}"
         )
     return f"Memory: off ({app.learning_off_reason}). Lucy sees only this session's conversation."
 

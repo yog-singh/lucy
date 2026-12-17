@@ -8,7 +8,7 @@ appear here.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -167,12 +167,30 @@ class Transcript(_Frozen):
 # --- Memory -------------------------------------------------------------------
 
 
+MemoryMode = Literal["full", "relevant"]
+"""What memory a chat prompt carries (`[context] memory`, ADR 0030 section 5)."""
+
+
 class MemoryContext(_Frozen):
-    """What memory hands to the context builder for one turn."""
+    """What memory hands to the context builder for one turn.
+
+    `profile` is the generated profile in the `"full"` mode and the short core (the
+    user's name) in the `"relevant"` mode; the builder puts either in the profile
+    section. `statement_ids` are the ids of `statements`, in the same order (empty
+    when the context was built without them, e.g. in a test)."""
 
     profile: str = ""
     instructions: list[str] = Field(default_factory=list)
     statements: list[str] = Field(default_factory=list)
+    statement_ids: list[int] = Field(default_factory=list)
+    mode: MemoryMode = "full"
+    #: The sensitivity tag of each of `statements` ("none", "health", "money",
+    #: "relationships", or None when not classified); empty when not known.
+    statement_sensitivities: list[str | None] = Field(default_factory=list)
+    #: Statements the sensitivity gate kept out of this turn (ids only).
+    withheld_ids: list[int] = Field(default_factory=list)
+    #: Whether the query included the user's previous message (a follow-up).
+    follow_up: bool = False
 
 
 # --- Capabilities (ADR 0008) --------------------------------------------------

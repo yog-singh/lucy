@@ -67,9 +67,11 @@ from lucy.memory.models import (
     ResetResult,
     ScoredEntity,
     ScoredStatement,
+    Sensitivity,
     Statement,
     StatementKind,
     VectorStatus,
+    stricter,
 )
 from lucy.memory.ports import (  # defined with the interface; re-exported here
     DERIVED_META_PREFIX,
@@ -141,7 +143,8 @@ _STATEMENT_COLUMNS = (
     " s.confidence, s.evidence_count, s.valid_from, s.invalid_at, s.superseded_by,"
     " s.recorded_at, s.last_observed_at,"
     " (SELECT json_group_array(episode_id) FROM (SELECT episode_id FROM statement_sources"
-    " WHERE statement_id = s.id ORDER BY episode_id))"
+    " WHERE statement_id = s.id ORDER BY episode_id)),"
+    " s.sensitivity"
 )
 
 
@@ -163,6 +166,7 @@ def _statement(row: Sequence[Any]) -> Statement:
         recorded_at=datetime.fromisoformat(row[13]),
         last_observed_at=datetime.fromisoformat(row[14]),
         sources=json.loads(row[15]),
+        sensitivity=None if row[16] is None else Sensitivity(row[16]),
     )
 
 
@@ -799,7 +803,8 @@ class SQLiteGraphStore:
             conn,
             "INSERT INTO statements (subject_id, predicate, object_id, object_value, text, kind,"
             " origin, confidence, evidence_count, valid_from, invalid_at, recorded_at,"
-            " last_observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) RETURNING id",
+            " last_observed_at, sensitivity)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?) RETURNING id",
             (
                 subject,
                 new.predicate,
@@ -813,6 +818,7 @@ class SQLiteGraphStore:
                 _opt_ts(new.invalid_at),
                 _ts(now),
                 _ts(new.observed_at or now),
+                None if new.sensitivity is None else new.sensitivity.value,
             ),
         )
         return row[0], subject
@@ -941,6 +947,44 @@ class SQLiteGraphStore:
                 (statement_id,),
             )
         return [_statement(row) for row in rows]
+
+    async def unclassified_statements(self, limit: int) -> list[Statement]:
+        """Up to `limit` current statements whose sensitivity is None, oldest first."""
+        async with self._read() as conn:
+            rows = await _all(
+                conn,
+                f"SELECT {_STATEMENT_COLUMNS} FROM statements s WHERE s.sensitivity IS NULL"
+                f" AND {self._current_sql()} ORDER BY s.id LIMIT ?",
+                (_ts(self._now()), limit),
+            )
+        return [_statement(row) for row in rows]
+
+    async def count_unclassified(self) -> int:
+        """How many current statements have no sensitivity yet."""
+        async with self._read() as conn:
+            (count,) = await _one(
+                conn,
+                f"SELECT count(*) FROM statements s WHERE s.sensitivity IS NULL"
+                f" AND {self._current_sql()}",
+                (_ts(self._now()),),
+            )
+        return int(count)
+
+    async def set_sensitivities(self, values: Mapping[int, Sensitivity]) -> int:
+        """Tag statements that are still unclassified (a tag already set is left
+        alone: it came from extraction or a stricter merge); returns how many were
+        tagged."""
+        if not values:
+            return 0
+        changed = 0
+        async with self._write() as conn:
+            for statement_id, tag in values.items():
+                async with conn.execute(
+                    "UPDATE statements SET sensitivity = ? WHERE id = ? AND sensitivity IS NULL",
+                    (Sensitivity(tag).value, statement_id),
+                ) as cursor:
+                    changed += cursor.rowcount
+        return changed
 
     async def active_instructions(self) -> list[Statement]:
         """All current instruction statements, oldest first."""
@@ -1071,6 +1115,7 @@ class SQLiteGraphStore:
         *,
         confidence: float | None = None,
         observed_at: datetime | None = None,
+        sensitivity: Sensitivity | None = None,
     ) -> Statement:
         """Record another observation supporting a statement.
 
@@ -1080,15 +1125,27 @@ class SQLiteGraphStore:
         `evidence_count` by one. Idempotent for retries: if `episode_ids` is
         non-empty and every one of them was already a source, `evidence_count`
         is not incremented again. Works on invalidated statements too (they
-        were true in their time).
+        were true in their time). `sensitivity`, if given, is the new evidence's
+        tag: the statement keeps the stricter of it and its own (`stricter`).
         """
         if confidence is not None and not 0.0 <= confidence <= 1.0:
             raise ValueError(f"confidence must be within [0, 1], got {confidence}")
         episodes = list(episode_ids)
         observed = _ts(observed_at or self._now())
         async with self._write() as conn:
-            if await _one(conn, "SELECT 1 FROM statements WHERE id = ?", (statement_id,)) is None:
+            found = await _one(
+                conn, "SELECT sensitivity FROM statements WHERE id = ?", (statement_id,)
+            )
+            if found is None:
                 raise GraphNotFoundError(f"statement {statement_id} does not exist")
+            if sensitivity is not None:
+                own = None if found[0] is None else Sensitivity(found[0])
+                tag = stricter(own, sensitivity)
+                if tag != own:
+                    await conn.execute(
+                        "UPDATE statements SET sensitivity = ? WHERE id = ?",
+                        (None if tag is None else tag.value, statement_id),
+                    )
             new_links = await self._link_sources(conn, statement_id, episodes)
             bump = 1 if not episodes or new_links > 0 else 0
             await conn.execute(
@@ -1110,7 +1167,8 @@ class SQLiteGraphStore:
         `new.valid_from` if given, else now, or stays at an earlier
         `invalid_at` it already had. Raises `GraphStoreError` (changing
         nothing) if the old statement is already superseded, or if the end
-        would fall before its `valid_from`.
+        would fall before its `valid_from`. The new statement keeps the stricter
+        of its own sensitivity and the old one's (`stricter`).
         """
         episodes = list(episode_ids)
         [vector] = await self._embed([new.text])
@@ -1119,7 +1177,8 @@ class SQLiteGraphStore:
         async with self._write() as conn:
             row = await _one(
                 conn,
-                "SELECT superseded_by, valid_from, invalid_at FROM statements WHERE id = ?",
+                "SELECT superseded_by, valid_from, invalid_at, sensitivity FROM statements"
+                " WHERE id = ?",
                 (old_id,),
             )
             if row is None:
@@ -1133,6 +1192,8 @@ class SQLiteGraphStore:
                 )
             if row[2] is not None:
                 end = min(end, datetime.fromisoformat(row[2]))
+            old_tag = None if row[3] is None else Sensitivity(row[3])
+            new = new.model_copy(update={"sensitivity": stricter(new.sensitivity, old_tag)})
             sid, subject = await self._insert_statement(conn, new, now)
             await self._link_sources(conn, sid, episodes)
             await conn.execute(
@@ -1952,6 +2013,12 @@ class SQLiteGraphStore:
                 " GROUP BY s.kind",
                 (now,),
             )
+            by_tag = await _all(
+                conn,
+                f"SELECT coalesce(s.sensitivity, ''), count(*) FROM statements s"
+                f" WHERE {self._current_sql()} GROUP BY s.sensitivity",
+                (now,),
+            )
             (statements,) = await _one(conn, "SELECT count(*) FROM statements")
             entities, merged = await _one(
                 conn,
@@ -1971,6 +2038,10 @@ class SQLiteGraphStore:
             entities_merged=merged,
             profile_versions=profiles,
             observations=observations,
+            current_by_sensitivity={
+                Sensitivity(row[0]): row[1] for row in by_tag if row[0] not in ("", "none")
+            },
+            current_unclassified=sum(row[1] for row in by_tag if row[0] == ""),
         )
 
     # --- Vector index maintenance ---------------------------------------------

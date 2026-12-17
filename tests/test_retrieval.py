@@ -530,13 +530,16 @@ def test_mismatched_embedder_is_rejected(graph: SQLiteGraphStore):
 async def test_memory_store_delegates_to_attached_retriever(
     tmp_path: Path, graph: SQLiteGraphStore, retriever: Retriever
 ):
-    await graph.add_statement(new("User likes tea"))
+    tea = await graph.add_statement(new("User likes tea"))
     await graph.save_profile("profile")
     async with SQLiteMemoryStore(graph.path) as store:
         assert await store.retrieve("tea", 500) == MemoryContext()
         store.use_retriever(retriever)
         assert await store.retrieve("tea", 500) == MemoryContext(
-            profile="profile", statements=["User likes tea"]
+            profile="profile",
+            statements=["User likes tea"],
+            statement_ids=[tea.id],
+            statement_sensitivities=[None],
         )
         store.use_retriever(None)
         assert await store.retrieve("tea", 500) == MemoryContext()

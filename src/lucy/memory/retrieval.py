@@ -37,23 +37,69 @@ question or small talk 0.62 to 0.74. So:
 With these defaults: recall@5 0.86 (0.71 before), MRR 0.93 (0.71), 2.2
 irrelevant statements per personal question (39), and 6 of 11 general or
 small-talk queries retrieve nothing (0 before; each got about 41).
+
+Two modes (`[context] memory`, ADR 0030 section 5). `"full"` is the above, with
+the whole profile. `"relevant"` (the default when the chat model is hosted)
+replaces the profile with a short core (`core_text`: the user's name) and applies
+a stricter bar (`RELEVANT_DEFAULTS`, overridable in `[retrieval.relevant]`):
+
+- a message with no content words once stop words and `SMALL_TALK_WORDS` are
+  removed ("hi", "thanks!", "good night") retrieves nothing (`skip_small_talk`);
+- the best vector match must stand out from the nearest statements: its
+  similarity minus their average must reach `min_lift`, or the message retrieves
+  nothing unless it names an entity in memory. Measured on `checks/retrieval_eval`
+  (2026-12-15, over the 40 nearest): personal questions 0.049 to 0.22; small
+  talk and general-knowledge questions up to 0.059, except one at 0.12 (a
+  question about a novel, matching the user's favourite author);
+- entities are expanded only when the message names them (`similar_entities`
+  off), keyword matches need the vector floor's similarity, the vector margin
+  is narrower and fewer statements are returned;
+- the sensitivity gate (`gate_sensitive`): a statement tagged health, money or
+  relationships, or not classified yet, is sent only when it is among the vector
+  hits for the user's words (the channel's hits at its floor and margin). One
+  that came only through a named entity's expansion or a keyword match is
+  withheld. When the message names someone or something, a gated vector hit must
+  also reach the floor with those names removed from the message: measured on
+  `checks/retrieval_eval` (2026-12-15), "how is Mira doing?" matched "Mira takes
+  medication for migraines" at 0.81 on the name alone (0.67 without it, below
+  the 0.68 floor), while a question about the migraines kept 0.87. The ids of
+  withheld statements that ranked high enough to be considered are in
+  `MemoryContext.withheld_ids`;
+- a follow-up (`retrieve(..., earlier=...)`): when the message alone retrieves
+  nothing and is not small talk, the query is tried once more with the user's
+  previous message of the same conversation before it ("and when is her
+  birthday?" after "tell me about my sister"). The caller decides what
+  `earlier` is: only the user's own words, never Lucy's replies or a guest's.
+
+The profile is replaced by the core (the user's name) in this mode, so no
+entity summary or profile text reaches the prompt; the standing instructions
+are sent whole in both modes.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Final
+from typing import Any, Final
 
 from lucy.core.context import estimate_tokens
 from lucy.core.jobs import utc_now
 from lucy.core.ports import Embedder
-from lucy.core.types import MemoryContext
+from lucy.core.types import MemoryContext, MemoryMode
 from lucy.memory import fts
-from lucy.memory.models import USER_ENTITY_ID, Entity, Origin, Statement, StatementKind
+from lucy.memory.models import (
+    DEFAULT_USER_NAME,
+    USER_ENTITY_ID,
+    Entity,
+    Origin,
+    Sensitivity,
+    Statement,
+    StatementKind,
+)
 from lucy.memory.ports import GraphStore
 
 log = logging.getLogger(__name__)
@@ -96,15 +142,97 @@ MAX_STATEMENTS: Final = 8
 EXPANSION_LIMIT: Final = 15
 #: The marker appended to an uncertain inference.
 UNCERTAIN_MARKER: Final = "unconfirmed inference"
+#: `min_lift` is checked only when the vector search found at least this many
+#: statements: with fewer, their average says little.
+LIFT_MIN_HITS: Final = 10
+#: Words that carry no request about the user's life: greetings, thanks, assent
+#: and the assistant's name. With `skip_small_talk`, a message made only of these
+#: and stop words retrieves nothing.
+SMALL_TALK_WORDS: Final = frozenset(
+    """
+    hi hii hello hey hiya yo lucy thanks thank thx ok okay okey yes yeah yep no nope sure
+    cool great nice fine good morning afternoon evening night bye goodbye later see
+    please sorry well oh ah hmm wow lol haha right alright
+    """.split()
+)
+
+#: Retriever parameters in the `"relevant"` mode (overridable in
+#: `[retrieval.relevant]`); the `"full"` mode keeps the constructor's defaults.
+#: Measured on `checks/retrieval_eval` (see docs/memory.md "As implemented").
+RELEVANT_DEFAULTS: Final[dict[str, Any]] = {
+    "vector_margin": 0.03,
+    "keyword_min_similarity": 0.68,
+    "max_statements": 4,
+    "skip_small_talk": True,
+    "min_lift": 0.06,
+    "similar_entities": False,
+    "gate_sensitive": True,
+}
+
+
+def retrieval_options(
+    mode: MemoryMode, full: dict[str, Any], relevant: dict[str, Any]
+) -> dict[str, Any]:
+    """The `Retriever` keyword arguments for `mode`. `full` (the `[retrieval]` values
+    set) in the `"full"` mode. In the `"relevant"` mode the same, with
+    `RELEVANT_DEFAULTS` over them and `relevant` (`[retrieval.relevant]`) over both:
+    a `[retrieval]` value applies to both modes only where the `"relevant"` mode
+    sets none of its own (the similarity floors)."""
+    if mode == "full":
+        return {**full, "mode": mode}
+    return {**full, **RELEVANT_DEFAULTS, **relevant, "mode": mode}
+
+
+def core_text(user: Entity) -> str:
+    """The core the `"relevant"` mode sends in place of the profile: the user's name
+    and aliases, e.g. "The user's name is Asha (also called Ash)."; "" while the
+    name is unknown (the placeholder `DEFAULT_USER_NAME` with no aliases)."""
+    aliases = [a for a in user.aliases if a.casefold() != DEFAULT_USER_NAME.casefold()]
+    if user.name == DEFAULT_USER_NAME and not aliases:
+        return ""
+    names = [user.name, *aliases] if user.name != DEFAULT_USER_NAME else aliases
+    also = f" (also called {', '.join(names[1:])})" if len(names) > 1 else ""
+    return f"The user's name is {names[0]}{also}."
 
 
 @dataclass(frozen=True)
 class Ranked:
-    """A candidate with its fused relevance and final score (for tests and debugging)."""
+    """A candidate with its fused relevance and final score (for tests and debugging).
+    `direct`: it was among the vector hits for the query (not only a keyword match
+    or a named entity's expansion), which is what the sensitivity gate asks."""
 
     statement: Statement
     relevance: float
     score: float
+    direct: bool = False
+
+
+def is_small_talk(query: str) -> bool:
+    """Whether `query` has no content words once stop words and `SMALL_TALK_WORDS`
+    are removed ("hi", "thanks!", "good night")."""
+    return not [w for w in fts.tokens(query) if w not in fts.STOPWORDS | SMALL_TALK_WORDS]
+
+
+def strip_names(query: str, entities: list[Entity]) -> str:
+    """`query` without the names and aliases of `entities` (whole words, case
+    ignored, with a possessive "'s"), spaces normalised."""
+    names = sorted({n for e in entities for n in e.names if n.strip()}, key=len, reverse=True)
+    if not names:
+        return query
+    pattern = r"\b(?:" + "|".join(re.escape(n) for n in names) + r")(?:'s|’s)?\b"
+    return " ".join(re.sub(pattern, " ", query, flags=re.IGNORECASE).split())
+
+
+def gated(statement: Statement) -> bool:
+    """Whether the sensitivity gate applies to `statement`: tagged health, money or
+    relationships, or not classified yet."""
+    return statement.sensitivity is not Sensitivity.NONE
+
+
+def lift(scores: list[float]) -> float:
+    """How far the best of `scores` (similarities, best first) stands above their
+    average: 0 for none."""
+    return scores[0] - sum(scores) / len(scores) if scores else 0.0
 
 
 def render(statement: Statement, *, now: datetime, uncertain_below: float = UNCERTAIN_BELOW) -> str:
@@ -161,6 +289,11 @@ class Retriever:
         expansion_limit: int = EXPANSION_LIMIT,
         max_statements: int | None = MAX_STATEMENTS,
         expand_user: bool = False,
+        mode: MemoryMode = "full",
+        skip_small_talk: bool = False,
+        min_lift: float | None = None,
+        similar_entities: bool = True,
+        gate_sensitive: bool = False,
     ) -> None:
         mine, theirs = embedder.capabilities, graph.embedder.capabilities
         if (mine.model, mine.dimensions) != (theirs.model, theirs.dimensions):
@@ -176,6 +309,8 @@ class Retriever:
             raise ValueError("vector_margin must not be negative")
         if max_statements is not None and max_statements < 1:
             raise ValueError("max_statements must be at least 1")
+        if min_lift is not None and min_lift < 0:
+            raise ValueError("min_lift must not be negative")
         self._graph = graph
         self._embedder = embedder
         self._count = count_tokens
@@ -194,45 +329,97 @@ class Retriever:
         self.entity_min_similarity = entity_min_similarity
         self.expansion_limit = expansion_limit
         self.max_statements = max_statements
+        #: `"full"`: the profile; `"relevant"`: the core in its place (`core_text`).
+        self.mode: MemoryMode = mode
+        self.skip_small_talk = skip_small_talk
+        self.min_lift = min_lift or None
+        #: Whether entities similar to the query (not named in it) are expanded.
+        self.similar_entities = similar_entities
+        #: Whether sensitive and unclassified statements need a direct vector hit.
+        self.gate_sensitive = gate_sensitive
         #: Whether the last query embedding failed (to log a failure and recovery once).
         self._embedder_failing = False
         #: Whether the user entity is expanded when it is matched. Off by default:
         #: most statements are about the user, so expanding it adds no signal.
         self.expand_user = expand_user
 
-    async def retrieve(self, query: str, budget: int) -> MemoryContext:
+    async def base(self) -> MemoryContext:
+        """What every turn gets whatever it says: the profile (`"full"`) or the core
+        (`"relevant"`), and the texts of all active instructions (oldest first)."""
+        if self.mode == "relevant":
+            profile = core_text(await self._graph.user_entity())
+        else:
+            current = await self._graph.current_profile()
+            profile = current.content if current else ""
+        instructions = await self._graph.active_instructions()
+        return MemoryContext(
+            profile=profile, instructions=[s.text for s in instructions], mode=self.mode
+        )
+
+    async def retrieve(
+        self, query: str, budget: int, *, earlier: str | None = None
+    ) -> MemoryContext:
         """The memory context for a turn whose user input is `query`.
 
-        `profile` is the current profile and `instructions` the texts of all
-        active instructions (oldest first); neither counts against `budget`.
-        `statements` are the best-ranked current non-instruction statements,
-        rendered by `render`, in rank order, as many as fit `budget` tokens
-        when each is counted as the context builder renders it ("- " + line),
-        and at most `max_statements`. A blank query or non-positive budget
-        yields no statements. If the embedder fails, the vector channels are
-        skipped and keyword and name matching still run (a warning is logged
+        `profile` and `instructions` are as `base` gives them; neither counts
+        against `budget`. `statements` are the best-ranked current non-instruction
+        statements, rendered by `render`, in rank order, as many as fit `budget`
+        tokens when each is counted as the context builder renders it ("- " +
+        line), and at most `max_statements`; `statement_ids` are their ids and
+        `statement_sensitivities` their tags. A blank query or non-positive
+        budget yields no statements. If the embedder fails, the vector channels
+        are skipped and keyword and name matching still run (a warning is logged
         when it starts failing, and an info line when it works again).
+
+        In the `"relevant"` mode, `earlier` (the user's previous message of the
+        same conversation, if the caller has one) is put before `query` for a
+        second try when `query` alone retrieves nothing and is not small talk;
+        `follow_up` is then set. With `gate_sensitive`, gated statements that are
+        not direct hits are skipped and their ids are in `withheld_ids`.
         """
-        profile = await self._graph.current_profile()
-        instructions = await self._graph.active_instructions()
-        context = MemoryContext(
-            profile=profile.content if profile else "",
-            instructions=[s.text for s in instructions],
-        )
+        context = await self.base()
         if not query.strip() or budget <= 0:
             return context
         now = self._clock()
+        ranked = await self.rank(query)
+        follow_up = False
+        if (
+            not ranked
+            and self.mode == "relevant"
+            and earlier
+            and earlier.strip()
+            and not is_small_talk(query)
+        ):
+            ranked = await self.rank(f"{earlier.strip()} {query.strip()}")
+            follow_up = bool(ranked)
         lines: list[str] = []
+        ids: list[int] = []
+        tags: list[str | None] = []
+        withheld: list[int] = []
         remaining = budget
-        for ranked in await self.rank(query):
+        for candidate in ranked:
             if self.max_statements is not None and len(lines) >= self.max_statements:
                 break
-            line = render(ranked.statement, now=now, uncertain_below=self.uncertain_below)
+            statement = candidate.statement
+            if self.gate_sensitive and gated(statement) and not candidate.direct:
+                withheld.append(statement.id)
+                continue
+            line = render(statement, now=now, uncertain_below=self.uncertain_below)
             cost = self._count(f"- {line}")
             if cost <= remaining:
                 lines.append(line)
+                ids.append(statement.id)
+                tags.append(None if statement.sensitivity is None else statement.sensitivity.value)
                 remaining -= cost
-        return context.model_copy(update={"statements": lines})
+        return context.model_copy(
+            update={
+                "statements": lines,
+                "statement_ids": ids,
+                "statement_sensitivities": tags,
+                "withheld_ids": withheld,
+                "follow_up": follow_up,
+            }
+        )
 
     async def _embed_query(self, query: str) -> list[float] | None:
         try:
@@ -259,10 +446,11 @@ class Retriever:
             log.info("query embedding works again; retrieving with vectors")
         return [float(x) for x in vector]
 
-    async def _entities(self, query: str, vector: list[float] | None) -> list[Entity]:
-        """Entities named in the query, then those similar to it; de-duplicated."""
-        found: dict[int, Entity] = {e.id: e for e in await self._graph.entities_mentioned_in(query)}
-        if vector is not None and self.entity_k > 0:
+    async def _entities(self, named: list[Entity], vector: list[float] | None) -> list[Entity]:
+        """Entities `named` in the query, then those similar to it (unless
+        `similar_entities` is off); de-duplicated."""
+        found: dict[int, Entity] = {e.id: e for e in named}
+        if vector is not None and self.entity_k > 0 and self.similar_entities:
             for hit in await self._graph.similar_entities_by_vector(vector, self.entity_k):
                 if hit.score >= self.entity_min_similarity:
                     found.setdefault(hit.entity.id, hit.entity)
@@ -271,19 +459,34 @@ class Retriever:
     async def rank(self, query: str) -> list[Ranked]:
         """All candidates for `query` that pass the gates, best first (no budget or
         `max_statements` applied)."""
+        content = [w for w in fts.tokens(query) if w not in fts.STOPWORDS]
+        if self.skip_small_talk and is_small_talk(query):
+            return []
         vector = await self._embed_query(query)
+        named = await self._graph.entities_mentioned_in(query)
         lists: list[list[Statement]] = []
         similarity: dict[int, float] = {}
+        direct: set[int] = set()
         if vector is not None:
             hits = await self._graph.similar_statements_by_vector(
                 vector, k=self.vector_k, kinds=SEARCHED_KINDS
             )
+            if (
+                self.min_lift is not None
+                and len(hits) >= LIFT_MIN_HITS
+                and lift([h.score for h in hits]) < self.min_lift
+                and not any(e.id != USER_ENTITY_ID for e in named)
+            ):
+                return []
             similarity = {h.statement.id: h.score for h in hits}
             floor = self.vector_min_similarity
             if hits and self.vector_margin is not None:
                 floor = max(floor, hits[0].score - self.vector_margin)
             lists.append([h.statement for h in hits if h.score >= floor])
-        keywords = " ".join(w for w in fts.tokens(query) if w not in fts.STOPWORDS)
+            direct = {s.id for s in lists[0]}
+            if self.gate_sensitive:
+                direct = await self._without_names(query, named, lists[0], direct)
+        keywords = " ".join(content)
         keyword_hits = []
         if keywords:
             keyword_hits = [
@@ -297,17 +500,42 @@ class Retriever:
             keyword_hits = [s for s in keyword_hits if similarity.get(s.id, -2.0) >= least]
         lists.append(keyword_hits)
         expanded: list[Statement] = []
-        for entity in await self._entities(query, vector):
+        for entity in await self._entities(named, vector):
             expanded.extend(
                 await self._graph.neighbours(
                     entity.id, kinds=SEARCHED_KINDS, limit=self.expansion_limit
                 )
             )
         lists.append(expanded)
-        return self.fuse(lists)
+        return self.fuse(lists, direct=direct)
 
-    def fuse(self, lists: list[list[Statement]]) -> list[Ranked]:
-        """Fuse ranked lists, weight, enforce stated-over-inferred, de-duplicate, sort."""
+    async def _without_names(
+        self, query: str, named: list[Entity], hits: list[Statement], direct: set[int]
+    ) -> set[int]:
+        """`direct`, less the gated statements that are vector hits only because the
+        query names someone or something: when the query names an entity (not the
+        user), a gated hit must also reach `vector_min_similarity` against the query
+        with the names and aliases removed ("how is Mira doing?" matches "Mira takes
+        medication for migraines" on the name alone; "what does Mira take for her
+        migraines?" still matches without it)."""
+        others = [e for e in named if e.id != USER_ENTITY_ID]
+        gated_hits = {s.id for s in hits if gated(s) and s.id in direct}
+        if not others or not gated_hits:
+            return direct
+        stripped = strip_names(query, others)
+        keep: set[int] = set()
+        if not is_small_talk(stripped):
+            vector = await self._embed_query(stripped)
+            if vector is not None:
+                again = await self._graph.similar_statements_by_vector(
+                    vector, k=self.vector_k, kinds=SEARCHED_KINDS
+                )
+                keep = {h.statement.id for h in again if h.score >= self.vector_min_similarity}
+        return {sid for sid in direct if sid not in gated_hits or sid in keep}
+
+    def fuse(self, lists: list[list[Statement]], *, direct: Collection[int] = ()) -> list[Ranked]:
+        """Fuse ranked lists, weight, enforce stated-over-inferred, de-duplicate, sort.
+        A statement whose id is in `direct` (the vector hits) is marked `direct`."""
         relevance: dict[int, float] = {}
         statements: dict[int, Statement] = {}
         for ranked in lists:
@@ -340,7 +568,7 @@ class Retriever:
             if key in texts:
                 continue  # the same sentence twice (e.g. stated and inferred): keep the best
             texts.add(key)
-            result.append(Ranked(statements[sid], relevance[sid], score[sid]))
+            result.append(Ranked(statements[sid], relevance[sid], score[sid], direct=sid in direct))
         return result
 
     def _weight(self, statement: Statement, now: datetime) -> float:

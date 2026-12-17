@@ -699,7 +699,9 @@ class Memory(InMemoryMemoryStore):
         super().__init__()
         self.context = context or MemoryContext()
 
-    async def retrieve(self, query: str, budget: int) -> MemoryContext:
+    async def retrieve(
+        self, query: str, budget: int, *, earlier: str | None = None
+    ) -> MemoryContext:
         return self.context
 
 

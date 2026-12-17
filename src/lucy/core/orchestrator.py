@@ -56,7 +56,7 @@ from lucy.core.reminders import TimerHandler
 from lucy.core.sentences import SentenceSplitter
 from lucy.core.toolchanges import ToolChanges
 from lucy.core.toolsets import ToolGroup, ToolSelector
-from lucy.core.trace import StepTrace, TurnTrace
+from lucy.core.trace import SentMemory, StepTrace, TurnTrace, sent_memory
 from lucy.core.types import (
     FinishReason,
     MemoryContext,
@@ -154,6 +154,7 @@ class _Turn:
     started_at: datetime = field(default_factory=_now)
     steps: list[StepTrace] = field(default_factory=list)
     context: list[SectionReport] = field(default_factory=list)
+    memory: SentMemory | None = None
     step: _Step | None = None  # the step currently streaming, if any
     presence: Presence | None = None  # who the turn is with, with `[people]` (ADR 0027)
 
@@ -248,6 +249,7 @@ class Orchestrator:
         people: PresencePolicy | None = None,
         guest_tools: Sequence[str] = (),
         learn: bool = True,
+        conversation_gap: timedelta = timedelta(minutes=5),
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be at least 1")
@@ -256,6 +258,9 @@ class Orchestrator:
         self._bus = bus
         self._gateway = gateway
         self._memory = memory
+        #: A follow-up's earlier message must be at most this old (`[learning]
+        #: conversation_gap_minutes`): an older one belongs to another conversation.
+        self._conversation_gap = conversation_gap
         self._context = context
         self._tools: dict[str, Tool] = {}
         for tool in tools:
@@ -511,7 +516,8 @@ class Orchestrator:
         # a tag, never an authorisation. Retrieval, confirmations and tools ignore them.
         note = seen_line(message.seen)
         scope: Sequence[AnyEvent] = episodes
-        if turn.guest and turn.presence is not None and self._people is not None:
+        guest = turn.guest and turn.presence is not None and self._people is not None
+        if guest:
             # A guest's turn (ADR 0027, run B): only the current guest run's exchanges,
             # no profile, instructions or memories (retrieval is not even asked), and
             # a line saying who Lucy is with and what is the owner's alone.
@@ -523,7 +529,8 @@ class Orchestrator:
             note = "\n".join(p for p in (line, note) if p)
         else:
             budget = self._context.token_budgets(window)["memories"]
-            memory = await self._memory.retrieve(query=message.text, budget=budget)
+            earlier = earlier_user_text(episodes, message, self._conversation_gap)
+            memory = await self._memory.retrieve(query=message.text, budget=budget, earlier=earlier)
         history = events_to_messages(kept)
         built = self._context.build(
             memory=memory,
@@ -532,6 +539,8 @@ class Orchestrator:
             turn_note=note,
         )
         turn.context = built.report
+        if not guest:
+            turn.memory = sent_memory(memory, built.report)
         if stale:
             turn.context = [
                 *built.report,
@@ -832,6 +841,7 @@ class Orchestrator:
             steps=turn.steps,
             context=turn.context,
             presence=turn.presence,
+            memory=turn.memory,
             outcome=outcome,
             error=error,
         )
@@ -855,6 +865,28 @@ class Orchestrator:
         """Publish to live clients; skipped once the bus is closed (during shutdown)."""
         if not self._bus.closed:
             await self._bus.publish(event)
+
+
+def earlier_user_text(
+    events: Sequence[AnyEvent], message: UserMessage, gap: timedelta
+) -> str | None:
+    """The user's previous message in `events` (one session's log) before `message`,
+    for a follow-up's retrieval (ADR 0030, section 5): None when there is none, when
+    it is more than `gap` older than `message` (another conversation), or when it
+    was a guest's turn. Only the user's own words: Lucy's replies and tool results
+    are never used."""
+    end = next((i for i in range(len(events) - 1, -1, -1) if events[i].id == message.id), None)
+    for event in reversed(events[: len(events) if end is None else end]):
+        if not isinstance(event, UserMessage):
+            continue
+        if message.ts - event.ts > gap:
+            return None
+        if event.turn_id is not None:
+            presence = turn_with(events, event.turn_id)
+            if presence is not None and presence.guest:
+                return None
+        return event.text.strip() or None
+    return None
 
 
 def _of_turns(events: Sequence[AnyEvent], turn_ids: set[str]) -> list[AnyEvent]:
