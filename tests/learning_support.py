@@ -11,6 +11,7 @@ from typing import Any
 from lucy.app import LucyApp
 from lucy.core.config import (
     AdapterConfig,
+    ContextSettings,
     LearningSettings,
     LLMSettings,
     RetrievalSettings,
@@ -73,7 +74,10 @@ def learning_settings(
     embedder: bool = True,
     learning: LearningSettings | None = None,
     retrieval: RetrievalSettings | None = None,
+    context: ContextSettings | None = None,
 ) -> Settings:
+    """Settings for the learning tests. The fake chat adapter would count as hosted, so
+    the memory mode is `"full"` (today's prompt) unless `context` says otherwise."""
     roles = {role: AdapterConfig(adapter=role) for role in ("chat", "extraction", "summary")}
     return Settings(
         llm=LLMSettings(roles=roles),
@@ -81,13 +85,14 @@ def learning_settings(
         memory=AdapterConfig(adapter="sqlite", options={"path": str(db)}),
         learning=learning or LearningSettings(conversation_gap_minutes=0),
         retrieval=retrieval or HASHING_RETRIEVAL_SETTINGS,
+        context=context or ContextSettings(memory="full"),
     )
 
 
 def make_app(db: Path, models: Models, **kwargs: Any) -> LucyApp:
     """An app on `db` with `models`. The profile rewrite after extraction is not
     delayed unless `profile_delay` is given (the real default waits a minute)."""
-    names = ("embedder", "learning", "retrieval")
+    names = ("embedder", "learning", "retrieval", "context")
     settings_kwargs = {k: kwargs.pop(k) for k in names if k in kwargs}
     kwargs.setdefault("runner_options", {"defer_delay": 0.01, "backoff": lambda _: 60.0})
     kwargs.setdefault("profile_delay", 0.0)

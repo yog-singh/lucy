@@ -48,6 +48,7 @@ from lucy.memory.models import (
     ResetResult,
     ScoredEntity,
     ScoredStatement,
+    Sensitivity,
     Statement,
     StatementKind,
     VectorStatus,
@@ -276,10 +277,25 @@ class GraphStore(Protocol):
         *,
         confidence: float | None = None,
         observed_at: datetime | None = None,
+        sensitivity: Sensitivity | None = None,
     ) -> Statement:
         """Another observation: link sources, set `confidence` if given, move
-        `last_observed_at` forward, count evidence once. Idempotent when every
+        `last_observed_at` forward, count evidence once, keep the stricter of the
+        statement's sensitivity and `sensitivity` (if given). Idempotent when every
         given episode was already a source."""
+        ...
+
+    async def unclassified_statements(self, limit: int) -> list[Statement]:
+        """Up to `limit` current statements whose sensitivity is None, oldest first."""
+        ...
+
+    async def count_unclassified(self) -> int:
+        """How many current statements have no sensitivity yet."""
+        ...
+
+    async def set_sensitivities(self, values: Mapping[int, Sensitivity]) -> int:
+        """Tag statements that are still unclassified (a tag already set is left
+        alone); returns how many were tagged."""
         ...
 
     async def supersede(

@@ -206,8 +206,12 @@ class MemoryStore(Protocol):
         """Append an event to the append-only episode log."""
         ...
 
-    async def retrieve(self, query: str, budget: int) -> MemoryContext:
-        """Return memory relevant to `query`, fitting within `budget` tokens."""
+    async def retrieve(
+        self, query: str, budget: int, *, earlier: str | None = None
+    ) -> MemoryContext:
+        """Return memory relevant to `query`, fitting within `budget` tokens.
+        `earlier` is the user's previous message of the same conversation, which
+        retrieval may use for a follow-up that does not name its subject."""
         ...
 
     async def recent_episodes(self, session_id: str, limit: int) -> list[AnyEvent]:

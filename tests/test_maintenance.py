@@ -39,6 +39,7 @@ from lucy.memory.maintenance import (
 from lucy.memory.models import USER_ENTITY_ID, Entity, Origin, StatementKind
 from lucy.memory.profile import ProfileWriter
 from lucy.memory.reflection import REFLECT_JOB
+from lucy.memory.sensitivity import SENSITIVITY_JOB
 from lucy.memory.sqlite_jobs import SQLiteJobStore
 from tests.fakes import FakeLLM, Pause
 from tests.graph_support import T0, Clock, HashingEmbedder, new
@@ -459,6 +460,7 @@ async def test_schedule_enqueues_due_jobs_in_order_once_per_interval(
         MERGE_JOB,
         FOCUS_JOB,
         REFLECT_JOB,
+        SENSITIVITY_JOB,
         SUMMARIES_JOB,
         PROFILE_JOB,
     ]
@@ -475,9 +477,17 @@ async def test_schedule_enqueues_due_jobs_in_order_once_per_interval(
     while (j := await jobs.claim(clock.now)) is not None:
         claimed.append(j.kind)
         await jobs.complete(j.id)
-    assert claimed == [DECAY_JOB, MERGE_JOB, FOCUS_JOB, REFLECT_JOB, SUMMARIES_JOB, PROFILE_JOB]
+    assert claimed == [
+        DECAY_JOB,
+        MERGE_JOB,
+        FOCUS_JOB,
+        REFLECT_JOB,
+        SENSITIVITY_JOB,
+        SUMMARIES_JOB,
+        PROFILE_JOB,
+    ]
     later = await schedule_maintenance(jobs, graph, now=T0 + 2 * DAY)
-    assert len(later) == 6 and {j.id for j in later}.isdisjoint(j.id for j in first)
+    assert len(later) == 7 and {j.id for j in later}.isdisjoint(j.id for j in first)
 
 
 async def test_schedule_uses_a_custom_interval_and_survives_a_clock_going_back(
@@ -487,9 +497,9 @@ async def test_schedule_uses_a_custom_interval_and_survives_a_clock_going_back(
     await schedule_maintenance(jobs, graph, now=T0, interval=timedelta(hours=6))
     assert await schedule_maintenance(jobs, graph, now=T0 + timedelta(hours=5)) == []
     six = timedelta(hours=6)
-    assert len(await schedule_maintenance(jobs, graph, now=T0 + six, interval=six)) == 6
+    assert len(await schedule_maintenance(jobs, graph, now=T0 + six, interval=six)) == 7
     # A recorded time in the future (clock went back) does not block scheduling forever.
-    assert len(await schedule_maintenance(jobs, graph, now=T0 - DAY)) == 6
+    assert len(await schedule_maintenance(jobs, graph, now=T0 - DAY)) == 7
 
 
 async def test_schedule_enqueues_reembed_whenever_vectors_are_missing(

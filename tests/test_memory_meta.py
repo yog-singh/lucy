@@ -120,6 +120,9 @@ async def _v4_connection(path: Path) -> aiosqlite.Connection:
 async def test_migration_4_to_5_keeps_everything(path: Path, clock: Clock) -> None:
     async with aiosqlite.connect(path, autocommit=True) as conn:
         assert await apply_migrations(conn, migrations.MIGRATIONS[:4]) == 4
+        # Today's store code writes the column migration 9 adds (migration 8
+        # rebuilds the table without it, migration 9 adds it back).
+        await conn.execute("ALTER TABLE statements ADD COLUMN sensitivity TEXT")
     # Write every kind of data through the stores' own SQL against the version-4 schema.
     memory = SQLiteMemoryStore(path)
     memory._conn = await _v4_connection(path)

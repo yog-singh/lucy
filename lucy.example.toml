@@ -257,6 +257,12 @@ focus_lapse_days           = 14
 focus_half_life_days       = 7
 interest_weeks             = 3
 interest_periods           = 3
+# Each statement is tagged health, money, relationships or none (ADR 0030). The
+# extraction model tags it; a statement containing one of a short list of
+# obvious words ("diagnosis", "salary", "divorce"...) is tagged with that
+# category whatever the model said. A category set here replaces its default
+# list (lucy.memory.sensitivity.SENSITIVE_WORDS); an empty list turns it off.
+# sensitive_words = { health = ["diagnosis", "medication", "therapist"] }
 
 [retrieval]
 # Optional; these are the defaults. Which statements a turn gets. The similarity
@@ -276,6 +282,28 @@ keyword_min_similarity = 0.62
 entity_min_similarity  = 0.75
 # At most this many statements per turn.
 max_statements         = 8
+
+[retrieval.relevant]
+# Optional; these are the defaults. The stricter bar of the "relevant" memory
+# mode ([context] memory). A value set above applies here too unless set here.
+# Measured on checks/retrieval_eval (invented statements; see docs/memory.md).
+vector_margin          = 0.03
+keyword_min_similarity = 0.68
+max_statements         = 4
+# A message with no words beyond stop words and greetings ("hi", "thanks",
+# "good night") retrieves nothing.
+skip_small_talk        = true
+# The best match must be this much more similar than the average of the
+# nearest statements, unless the message names a person, place or thing Lucy
+# knows; otherwise nothing is retrieved. 0 turns the check off.
+min_lift               = 0.06
+# Expand only the people, places and things the message names, not those that
+# are merely similar to it.
+similar_entities       = false
+# A statement about health, money or relationships (or one not yet classified)
+# is sent only when the message itself finds it by meaning, not when it comes
+# only through a person the message names or a shared keyword (ADR 0030).
+gate_sensitive         = true
 
 [tools]
 # Optional. Tools let the chat model look things up, mostly on the internet.
@@ -532,6 +560,15 @@ layout = "stable_prefix"
 # real tokens, about 6 s. 1,200 keeps about 60 messages. With hosted chat
 # (anthropic adapter) there is no re-warm, so this can be raised.
 history_tokens = 1200
+# What memory each chat prompt carries (ADR 0030). "full": the whole profile,
+# every standing instruction and the statements retrieved under [retrieval].
+# "relevant": the user's name in place of the profile, the standing
+# instructions, and only statements related to the message, under the stricter
+# [retrieval.relevant]. The profile is still written and `lucy memory profile`
+# still shows it. Unset (the default): "relevant" when the chat model is
+# hosted (for example the anthropic adapter), "full" when it runs on this
+# machine. Each turn's trace records the mode and the statements sent.
+# memory = "relevant"
 
 [residency]
 # Optional; these are the defaults. Keeps the chat model's memory on the model

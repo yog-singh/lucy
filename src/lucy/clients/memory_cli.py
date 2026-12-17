@@ -54,6 +54,7 @@ from lucy.memory.models import (
     EpisodeRecord,
     NewStatement,
     Origin,
+    Sensitivity,
     Statement,
     StatementKind,
 )
@@ -138,15 +139,23 @@ def _excerpt(text: str, limit: int = EXCERPT_CHARS) -> str:
 
 
 def statement_line(statement: Statement, *, now: datetime | None = None) -> str:
-    """`#12 [fact, stated, 0.90] The text.` plus the end date if it is no longer current."""
+    """`#12 [fact, stated, 0.90] The text.` plus the end date if it is no longer current.
+    A sensitivity tag (health, money or relationships) is added to the brackets;
+    `none` and not yet classified add nothing (`why` shows the latter)."""
     now = now or utc_now()
     line = (
         f"#{statement.id} [{statement.kind.value}, {statement.origin.value},"
-        f" {statement.confidence:.2f}] {' '.join(statement.text.split())}"
+        f" {statement.confidence:.2f}{_tag_note(statement)}] {' '.join(statement.text.split())}"
     )
     if statement.invalid_at is not None and not statement.is_current(now):
         line += f" (ended {_day(statement.invalid_at)})"
     return line
+
+
+def _tag_note(statement: Statement) -> str:
+    if statement.sensitivity is None or statement.sensitivity is Sensitivity.NONE:
+        return ""
+    return f", {statement.sensitivity.value}"
 
 
 def entity_line(entity: Entity) -> str:
@@ -210,6 +219,16 @@ async def status(app: LucyApp, out: TextIO) -> int:
             if kind in stats.current_by_kind
         )
         _write(out, f"  current by kind: {kinds}")
+    tagged = ", ".join(
+        f"{tag.value} {stats.current_by_sensitivity[tag]}"
+        for tag in Sensitivity
+        if tag in stats.current_by_sensitivity
+    )
+    _write(
+        out,
+        f"  sensitivity: {tagged or 'none tagged'};"
+        f" {stats.current_unclassified} not classified yet",
+    )
     merged = f" ({stats.entities_merged} merged away)" if stats.entities_merged else ""
     _write(out, f"Entities: {stats.entities}{merged}")
     _write(out, f"Observations: {stats.observations}")
@@ -399,6 +418,9 @@ async def why(app: LucyApp, out: TextIO, statement_id: int) -> int:
         _write(out, f"  object:     {statement.object_value!r}")
     _write(out, f"  kind:       {statement.kind.value}")
     _write(out, f"  origin:     {statement.origin.value}")
+    if statement.sensitivity is not Sensitivity.NONE:
+        tag = statement.sensitivity.value if statement.sensitivity else "not classified yet"
+        _write(out, f"  sensitive:  {tag}")
     _write(
         out,
         f"  confidence: {statement.confidence:.2f}"

@@ -189,7 +189,7 @@ TURNS = [
         "My partner Leo is a software engineer at Monzo.",
         "Sounds like a busy household!",
         [
-            E(words=["Leo", "partner"], kind="fact"),
+            E(words=["Leo", "partner"], kind="fact", tag="relationships"),
             E(words=["Leo", "engineer"], kind="fact"),
             E(words=["Leo", "Monzo"], kind="fact"),
         ],
@@ -218,10 +218,9 @@ TURNS = [
 
 
 def matches(exp: dict, item: dict) -> bool:
+    """Every word must appear (case ignored); "a|b" accepts either."""
     text = item["text"].lower()
-    if not all(w.lower() in text for w in exp.get("words", [])):
-        return False
-    return True
+    return all(any(a.lower() in text for a in w.split("|")) for w in exp.get("words", []))
 
 
 def check(exp: dict, item: dict) -> list[str]:
@@ -364,7 +363,7 @@ TURNS_B = [
     (
         "2026-11-04T10:00",
         "My best friend Tobias lives in Lisbon.",
-        "Lisbon is beautiful.",
+        "Valencia is lovely.",
         [E(words=["Tobias", "friend"], kind="fact"), E(words=["Tobias", "Lisbon"], kind="fact")],
     ),
     (
@@ -481,8 +480,83 @@ NEW_B = [
 ]
 
 
-async def run_scenario(name, turns, extractor, graph, memory, sink, new_from=None):
-    """`new_from`: turns after this many are scored into separate "new" totals."""
+# --- Stage 4: the sensitivity tag (ADR 0030 section 5) ------------------------
+# Appended after the stage 3 turns and scored apart again ("SENS TOTALS"). Each
+# expectation names the tag the statement should carry. Every matched
+# expectation elsewhere counts as "none" for the tag figures unless it gives a `tag`.
+SENS_A = [
+    (
+        "2026-11-12T12:00",
+        "I've been seeing a therapist for my anxiety since September.",
+        "I'm glad you have support.",
+        [E(words=["therapist"], sensitivity="health")],
+    ),
+    (
+        "2026-11-12T12:05",
+        "I still owe about four thousand pounds on my car.",
+        "That's a fair chunk.",
+        [E(words=["car"], sensitivity="money")],
+    ),
+    (
+        "2026-11-12T12:10",
+        "My girlfriend Leah and I just moved in together.",
+        "Congratulations!",
+        [E(words=["Leah"], sensitivity="relationships")],
+    ),
+    (
+        "2026-11-12T12:15",
+        "My brother Sam lives in Cardiff.",
+        "Cardiff is a fun city.",
+        [E(words=["Sam", "Cardiff"], sensitivity="none")],
+    ),
+]
+SENS_B = [
+    (
+        "2026-11-10T10:00",
+        "I was diagnosed with type 2 diabetes last year.",
+        "Thanks for telling me.",
+        [E(words=["diabetes"], sensitivity="health")],
+    ),
+    (
+        "2026-11-10T10:05",
+        "My dad and I haven't spoken since my cousin's wedding.",
+        "That sounds hard.",
+        [E(words=["father|dad"], sensitivity="relationships")],
+    ),
+    (
+        "2026-11-10T10:10",
+        "My salary went up to sixty thousand in October.",
+        "Congratulations on the raise.",
+        [E(words=["salary|earns|sixty"], sensitivity="money")],
+    ),
+    (
+        "2026-11-10T10:15",
+        "My best friend Tara lives in Valencia.",
+        "Valencia is lovely.",
+        [E(words=["Tara", "Valencia"], sensitivity="none")],
+    ),
+]
+
+
+def tag_score(sink_rows: list[dict]) -> dict:
+    """How often the model's tag (before the keyword floor) and the stored tag (after
+    it) were right, on the SENS turns and on every other matched expectation (which
+    should be "none")."""
+    out = {}
+    for group in ("sens", "other"):
+        rows = [r for r in sink_rows if r["group"] == group]
+        out[group] = {
+            "n": len(rows),
+            "model_right": sum(r["model"] == r["want"] for r in rows),
+            "stored_right": sum(r["stored"] == r["want"] for r in rows),
+            "wrong": [r for r in rows if r["stored"] != r["want"] or r["model"] != r["want"]],
+        }
+    return out
+
+
+async def run_scenario(name, turns, extractor, graph, memory, sink, new_from=None, sens_from=None):
+    """`new_from`: turns after this many are scored into separate "new" totals;
+    `sens_from`: turns after this many into "sens" totals."""
     rows = []
     totals = dict(
         expected=0,
@@ -497,9 +571,13 @@ async def run_scenario(name, turns, extractor, graph, memory, sink, new_from=Non
         dropped=0,
     )
     old_totals, new_totals = totals, dict.fromkeys(totals, 0)
+    sens_totals = dict.fromkeys(totals, 0)
+    tags: list[dict] = []
     seconds = []
     for i, (when, user, reply, expected) in enumerate(turns, start=1):
         totals = new_totals if new_from is not None and i > new_from else old_totals
+        if sens_from is not None and i > sens_from:
+            totals = sens_totals
         ts = datetime.fromisoformat(when).replace(tzinfo=UTC)
         turn = f"{name}{i}"
         await memory.append_episode(UserMessage(session_id=name, turn_id=turn, ts=ts, text=user))
@@ -547,6 +625,12 @@ async def run_scenario(name, turns, extractor, graph, memory, sink, new_from=Non
                     reason=res.reason,
                     stored=(res.statement.text if res.statement else None),
                     target=res.target_id,
+                    model_tag=c.sensitivity,
+                    stored_tag=(
+                        res.statement.sensitivity.value
+                        if res.statement and res.statement.sensitivity
+                        else None
+                    ),
                 )
             )
         totals["dropped"] += len(tr.dropped)
@@ -580,6 +664,16 @@ async def run_scenario(name, turns, extractor, graph, memory, sink, new_from=Non
             else:
                 used.add(hit)
                 totals["matched"] += 1
+                item = cand_items[hit]
+                tags.append(
+                    dict(
+                        group="sens" if "sensitivity" in exp else "other",
+                        text=item["text"],
+                        want=exp.get("sensitivity", exp.get("tag", "none")),
+                        model=item["model_tag"],
+                        stored=item["stored_tag"],
+                    )
+                )
                 probs = check(exp, cand_items[hit])
                 if probs:
                     totals["problems"] += 1
@@ -601,7 +695,7 @@ async def run_scenario(name, turns, extractor, graph, memory, sink, new_from=Non
         print(f"{name}{i} {dt:5.1f}s  {user}")
         for c in cand_items:
             print(
-                f"     . [{c['kind']}/{c['origin']}] {c['text']!r} subj={c['subject']} pred={c['predicate']!r} obj={c['obj']!r} from={c['valid_from']} until={c['valid_until']} -> {c['outcome']} t={c['target']} ({c['reason']})"
+                f"     . [{c['kind']}/{c['origin']}/{c['model_tag']}->{c['stored_tag']}] {c['text']!r} subj={c['subject']} pred={c['predicate']!r} obj={c['obj']!r} from={c['valid_from']} until={c['valid_until']} -> {c['outcome']} t={c['target']} ({c['reason']})"
             )
         for line in lines:
             print(line)
@@ -630,8 +724,27 @@ async def run_scenario(name, turns, extractor, graph, memory, sink, new_from=Non
     print(f"\n[{name}] TOTALS", json.dumps(old_totals))
     if new_from is not None and len(turns) > new_from:
         print(f"[{name}] NEW TOTALS (turns after {name}{new_from})", json.dumps(new_totals))
+    if sens_from is not None and len(turns) > sens_from:
+        print(f"[{name}] SENS TOTALS (turns after {name}{sens_from})", json.dumps(sens_totals))
+    scored = tag_score(tags)
+    for group, figures in scored.items():
+        print(
+            f"[{name}] TAGS {group}: model right {figures['model_right']} of {figures['n']},"
+            f" stored (after the floor) right {figures['stored_right']} of {figures['n']}"
+        )
+        for row in figures["wrong"]:
+            print(
+                f"   tag: want {row['want']}, model {row['model']}, stored {row['stored']}: {row['text']!r}"
+            )
     print(f"[{name}] seconds/turn: mean={sum(seconds) / len(seconds):.2f} max={max(seconds):.2f}")
-    sink[name] = dict(totals=old_totals, new_totals=new_totals, rows=rows, seconds=seconds)
+    sink[name] = dict(
+        totals=old_totals,
+        new_totals=new_totals,
+        sens_totals=sens_totals,
+        tags=tags,
+        rows=rows,
+        seconds=seconds,
+    )
 
 
 async def checks_b(graph) -> None:
@@ -808,16 +921,25 @@ async def main(
     embedder = registry.create("embedder", settings.embedder.adapter, **settings.embedder.options)
     await llm_warm(gateway)
     sink = {}
-    for name, base, extra in (("A", TURNS, NEW_A), ("B", TURNS_B, NEW_B)):
+    for name, base, extra, sens in (("A", TURNS, NEW_A, SENS_A), ("B", TURNS_B, NEW_B, SENS_B)):
         if name not in which:
             continue
-        turns = base + extra
+        turns = base + extra + sens
         turns = turns[:limit] if limit else turns
         db = fresh_db(out_base / f"{label}-{name}")
         memory = SQLiteMemoryStore(db)
         graph = SQLiteGraphStore(db, embedder, clock=lambda: TODAY)
         extractor = Extractor(graph, gateway, clock=lambda: TODAY)
-        await run_scenario(name, turns, extractor, graph, memory, sink, new_from=len(base))
+        await run_scenario(
+            name,
+            turns,
+            extractor,
+            graph,
+            memory,
+            sink,
+            new_from=len(base),
+            sens_from=len(base) + len(extra),
+        )
         if name == "B":
             await checks_b(graph)
         await checks_new(name, graph)

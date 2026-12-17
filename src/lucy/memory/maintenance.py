@@ -66,6 +66,14 @@ from lucy.memory.profile import (
     unsupported_terms,
 )
 from lucy.memory.reflection import REFLECT_JOB
+from lucy.memory.sensitivity import (
+    BATCH_SIZE,
+    BATCHES_PER_RUN,
+    DEFAULT_FLOOR,
+    SENSITIVITY_JOB,
+    Floor,
+    classify_unclassified,
+)
 from lucy.memory.sqlite_jobs import SQLiteJobStore
 from lucy.prompts import load_prompt
 
@@ -83,13 +91,15 @@ FOCUS_JOB: Final = "memory.focus"
 #: changes confidences), merges before focus, reflection and summaries (a merge
 #: changes the survivor's statements and observations), focus and interest
 #: (`lucy.memory.focus`) and reflection (`lucy.memory.reflection`) before
-#: summaries and the profile (so they include what they inferred), and the
+#: summaries and the profile (so they include what they inferred), the
+#: sensitivity backfill after them (they write unclassified statements), and the
 #: profile last.
 SCHEDULED_JOBS: Final = (
     DECAY_JOB,
     MERGE_JOB,
     FOCUS_JOB,
     REFLECT_JOB,
+    SENSITIVITY_JOB,
     SUMMARIES_JOB,
     PROFILE_JOB,
 )
@@ -641,6 +651,48 @@ def merge_handler(
     return handle
 
 
+#: The sensitivity job continues itself under this dedupe key while its first run
+#: (keyed by `SENSITIVITY_JOB`) is still running, and vice versa.
+SENSITIVITY_CONTINUATION_KEY: Final = f"{SENSITIVITY_JOB}.continue"
+
+
+def sensitivity_handler(
+    gateway: LLMGateway,
+    graph: GraphStore,
+    job_store: JobStore,
+    *,
+    role: str = "extraction",
+    batch_size: int = BATCH_SIZE,
+    batches: int = BATCHES_PER_RUN,
+    words: Floor = DEFAULT_FLOOR,
+) -> Handler:
+    """Handler for `SENSITIVITY_JOB`: one bounded `classify_unclassified` run on the
+    `role` model, then a continuation while unclassified statements remain and the
+    run made progress. Makes no call when nothing is unclassified."""
+
+    async def handle(job: Job) -> None:
+        result = await classify_unclassified(
+            gateway, graph, role=role, batch_size=batch_size, batches=batches, words=words
+        )
+        if result.classified and result.remaining:
+            key = (
+                SENSITIVITY_CONTINUATION_KEY
+                if job.dedupe_key == SENSITIVITY_JOB
+                else SENSITIVITY_JOB
+            )
+            await job_store.enqueue(SENSITIVITY_JOB, {}, dedupe_key=key)
+
+    return handle
+
+
+async def request_sensitivity(job_store: JobStore, graph: GraphStore) -> Job | None:
+    """Enqueue the sensitivity backfill if any current statement is unclassified
+    (called when the extraction backlog has drained); None when nothing is."""
+    if not await graph.count_unclassified():
+        return None
+    return await job_store.enqueue(SENSITIVITY_JOB, {}, dedupe_key=SENSITIVITY_JOB)
+
+
 def reembed_handler(graph: GraphStore, job_store: JobStore, *, batch: int = 256) -> Handler:
     """Handler for `REEMBED_JOB`: embed up to `batch` missing vectors, then enqueue a
     continuation while vectors are still missing and this run made progress.
@@ -674,7 +726,8 @@ async def schedule_maintenance(
     `REEMBED_JOB` is enqueued whenever vectors are missing, regardless of
     the interval. Dedupe keys (the kind) mean a pending job is never
     duplicated: enqueueing returns it instead. All jobs are due at `now` and
-    enqueued in order (re-embed, decay, merge, focus, reflect, summaries, profile), so a
+    enqueued in order (re-embed, decay, merge, focus, reflect, sensitivity, summaries,
+    profile), so a
     runner that takes due jobs in id order runs them in that order.
 
     For an app that is not always running, call this at startup and then

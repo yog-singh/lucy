@@ -28,7 +28,7 @@ from pydantic import (
 
 from lucy.core.context import ContextLayout
 from lucy.core.names import clean_name
-from lucy.core.types import Risk
+from lucy.core.types import MemoryMode, Risk
 
 
 class ConfigError(ValueError):
@@ -167,15 +167,23 @@ class LearningSettings(BaseModel):
     """Calendar weeks of focus that make a topic an interest."""
     interest_periods: int | None = Field(default=None, ge=1)
     """The focus period whose start makes a topic an interest."""
+    sensitive_words: dict[Literal["health", "money", "relationships"], list[str]] = Field(
+        default_factory=dict
+    )
+    """The keyword floor of the sensitivity tag (ADR 0030, section 5;
+    `lucy.memory.sensitivity.SENSITIVE_WORDS`): a statement containing one of a
+    category's words is tagged with it whatever the extraction model said. A
+    category given here replaces its default list; an empty list turns it off."""
 
 
-class RetrievalSettings(BaseModel):
+class RetrievalParams(BaseModel):
     """Per-turn memory retrieval thresholds (`lucy.memory.retrieval.Retriever`).
 
-    Every field is optional; None (absent) keeps the retriever's default. The
-    similarity values are cosine similarities and depend on the embedding model
-    (the defaults were measured for `embeddinggemma-2` with the "query: " /
-    "passage: " prefixes): re-measure them when the embedder changes.
+    Every field is optional; None (absent) keeps the retriever's default for the
+    memory mode (`retrieval_options`). The similarity values are cosine
+    similarities and depend on the embedding model (the defaults were measured
+    for `embeddinggemma-2` with the "query: " / "passage: " prefixes): re-measure
+    them when the embedder changes.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -191,8 +199,47 @@ class RetrievalSettings(BaseModel):
     entity_min_similarity: float | None = Field(default=None, ge=-1, le=1)
     """Entities similar to the query (not named in it) are expanded only from this
     similarity up."""
+    similar_entities: bool | None = None
+    """Whether entities similar to the query (not named in it) are expanded at all;
+    entities the query names always are."""
     max_statements: int | None = Field(default=None, ge=1)
     """At most this many retrieved statements are given to a turn."""
+    skip_small_talk: bool | None = None
+    """A message with no content words once stop words and greetings ("hi", "thanks",
+    "good night") are removed retrieves nothing."""
+    min_lift: float | None = Field(default=None, ge=0)
+    """The best vector match must be at least this much more similar than the average
+    of the nearest statements, or the message retrieves nothing unless it names a
+    person, place or thing in memory (0 turns the check off)."""
+    gate_sensitive: bool | None = None
+    """A statement tagged health, money or relationships, or not yet classified, is
+    sent only when the user's words retrieve it by vector (not only through a named
+    person or a keyword). On by default in the `relevant` mode only."""
+
+
+class RetrievalSettings(RetrievalParams):
+    """`[retrieval]`: the parameters for the `full` memory mode, and in
+    `[retrieval.relevant]` those for the `relevant` mode (`ContextSettings.memory`)."""
+
+    relevant: RetrievalParams = Field(default_factory=RetrievalParams)
+    """Overrides for the `relevant` mode, whose defaults are stricter."""
+
+
+LOCAL_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def hosted_reason(config: AdapterConfig) -> str | None:
+    """Why an LLM role's adapter is not on this machine, or None when it is: an
+    `ollama` adapter with no `base_url`, or an `ollama` or `openai_compat` adapter
+    whose `base_url` is a loopback host. Anything else counts as hosted."""
+    base_url = config.options.get("base_url")
+    if config.adapter == "ollama" and base_url is None:
+        return None
+    if config.adapter in ("ollama", "openai_compat") and base_url:
+        if urlsplit(str(base_url)).hostname in LOCAL_HOSTS:
+            return None
+        return f"{config.adapter} at {base_url}"
+    return f"adapter {config.adapter!r}"
 
 
 class _ToolOptions(BaseModel):
@@ -880,6 +927,15 @@ class ContextSettings(BaseModel):
     gemma4:12b-mlx), so this bounds that cost. Measured 2026-11-17: without it the
     200-event window carried about 4,900 tokens of history."""
 
+    memory: MemoryMode | None = None
+    """What memory a chat prompt carries (ADR 0030, section 5). `"full"`: the whole
+    profile, every standing instruction and the statements retrieved under the
+    `[retrieval]` parameters. `"relevant"`: a short core (the user's name) in place
+    of the profile, the standing instructions, and only statements related to the
+    message, under the stricter `[retrieval.relevant]` parameters. None (absent):
+    `"relevant"` when the chat role's model is hosted (`hosted_reason`), `"full"`
+    when it runs on this machine (`Settings.memory_mode`)."""
+
 
 class ResidencySettings(BaseModel):
     """Bounding the chat model's memory on its server (`lucy.core.residency`).
@@ -1083,6 +1139,14 @@ class Settings(BaseModel):
                 'model = "lfm3-vl", extra = { reasoning_effort = "none", max_tokens = 300 } }'
             )
         return self
+
+    @property
+    def memory_mode(self) -> MemoryMode:
+        """`[context] memory`, or when it is not set: `"relevant"` if the chat role's
+        model is hosted (`hosted_reason`), `"full"` if it runs on this machine."""
+        if self.context.memory is not None:
+            return self.context.memory
+        return "relevant" if hosted_reason(self.llm.roles["chat"]) else "full"
 
 
 def load_settings(path: str | Path) -> Settings:

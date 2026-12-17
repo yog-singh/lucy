@@ -31,7 +31,6 @@ import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -40,7 +39,6 @@ from replay_gold import Candidate, load_gold, render_gold, score, spread_sample 
 
 NAME = "learning_replay"
 REAL_DB = REPO / "data" / "lucy.db"
-LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 TURN_TIMEOUT = 900.0
 
 
@@ -123,28 +121,16 @@ def cmd_sample(args: argparse.Namespace) -> int:
 # --- Replay -------------------------------------------------------------------------------
 
 
-def _hosted(config) -> str | None:  # config: lucy.core.config.AdapterConfig
-    """Why an LLM role's adapter is not local, or None when it runs on this machine."""
-    base_url = config.options.get("base_url")
-    if config.adapter == "ollama" and base_url is None:
-        return None
-    if config.adapter in ("ollama", "openai_compat") and base_url:
-        if urlparse(base_url).hostname in LOCAL_HOSTS:
-            return None
-        return f"{config.adapter} at {base_url}"
-    return f"adapter {config.adapter!r}"
-
-
 def local_roles(settings, roles: list[str], allow_hosted: bool):
     """`settings.llm` cut down to `roles`, refusing roles served by a hosted model."""
-    from lucy.core.config import LLMSettings
+    from lucy.core.config import LLMSettings, hosted_reason
 
     kept = {}
     for role in roles:
         config = settings.llm.roles.get(role)
         if config is None:
             raise SystemExit(f"the config has no {role!r} LLM role")
-        reason = _hosted(config)
+        reason = hosted_reason(config)
         if reason and not allow_hosted:
             raise SystemExit(
                 f"the {role!r} role uses {reason}, which would send personal text off this"

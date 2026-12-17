@@ -30,7 +30,9 @@ __all__ = ["MemoryStoreError", "SQLiteMemoryStore", "apply_migrations"]
 
 
 class _Retriever(Protocol):
-    async def retrieve(self, query: str, budget: int) -> MemoryContext: ...
+    async def retrieve(
+        self, query: str, budget: int, *, earlier: str | None = None
+    ) -> MemoryContext: ...
 
 
 @registry.register("memory", "sqlite")
@@ -150,8 +152,10 @@ class SQLiteMemoryStore:
             row = await cursor.fetchone()
         return TurnTrace.model_validate_json(row[0]) if row else None
 
-    async def retrieve(self, query: str, budget: int) -> MemoryContext:
+    async def retrieve(
+        self, query: str, budget: int, *, earlier: str | None = None
+    ) -> MemoryContext:
         """Memory for `query` from the attached retriever; empty if none is attached."""
         if self._retriever is None:
             return MemoryContext()
-        return await self._retriever.retrieve(query, budget)
+        return await self._retriever.retrieve(query, budget, earlier=earlier)

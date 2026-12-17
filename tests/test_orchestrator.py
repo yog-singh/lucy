@@ -363,7 +363,9 @@ async def test_llm_error_ends_turn_and_next_turn_still_works() -> None:
 
 async def test_memory_error_ends_turn_with_error() -> None:
     class BrokenRetrieval(InMemoryMemoryStore):
-        async def retrieve(self, query: str, budget: int) -> MemoryContext:
+        async def retrieve(
+            self, query: str, budget: int, *, earlier: str | None = None
+        ) -> MemoryContext:
             raise OSError("disk gone")
 
     async with Harness([], memory=BrokenRetrieval()) as h:

@@ -196,6 +196,7 @@ uv run python checks/extract_eval/extract_eval.py --scenarios A --turns 3   # sm
 - Takes about 4 to 6 minutes (28 turns in A, 30 in B, about 3 to 6 s a turn).
 - Scenario A has 25 expected statements and 11 turns that should store nothing; B has 21 expected and 13 nothing turns. `TOTALS` reports `matched` and `missed` against `expected`, `spurious` extras, `problems` (matched but wrong kind, origin, date or outcome), `nothing_ok` of `nothing_turns`, and failures. Scenario B ends with `CHECKS`, each PASS or FAIL. A run with `--turns` reports the end-state checks as failures because the later turns are missing.
 - Output: `data/checks/extract_eval/LABEL.json`, and the databases in `LABEL-A/` and `LABEL-B/`.
+- Since 2026-12-15 each scenario ends with 4 turns whose statements have an expected sensitivity tag, scored apart ("SENS TOTALS"), and prints how often the model's tag and the stored tag (after the keyword floor) were right ("TAGS").
 
 Baselines: 2026-11-12, `gemma4:12b-mlx` found 24 to 25 of 25 expected statements in A (`qwen3.5:2b-mlx`: 17 to 20); after the reconciler fix, 25/25 and 21/21, with one nothing turn lost in one of two runs.
 
@@ -217,6 +218,25 @@ uv run python checks/learning_replay/learning_replay.py compare data/checks/lear
 - Options: `--db` (the log to read, default `data/lucy.db`), `--gold PATH` (default `OUT/gold.toml`; not inside the run's own directory, which each replay replaces), `--out`.
 - Takes about 3 to 6 s a turn with `gemma4:12b-mlx` (the `extract_eval` rate), so a full replay of about 500 turns is roughly half an hour to an hour; a `--limit 15` smoke run, a minute or two.
 - Unit tests for the gold file, sampling and scoring: `tests/test_check_learning_replay.py`.
+
+## retrieval_eval
+
+Builds a fresh graph about an invented user (50 statements, 7 of them tagged health, money or relationships, 6 entities) embedded with the configured `[embedder]`, and asks the real `Retriever` 30 labelled personal questions, 8 greetings, 5 small-talk and 10 general-knowledge queries. It also asks 5 questions that name a sensitive statement's subject outright (it must be returned), 5 that reach one only through a person's name or a shared word (it must be withheld in `relevant` mode), and 4 two-message follow-ups, with and without the first message. Only the embedder runs; no chat model.
+
+```
+uv run python checks/retrieval_eval/retrieval_eval.py                  # full mode ([retrieval])
+uv run python checks/retrieval_eval/retrieval_eval.py --mode relevant  # [retrieval.relevant]
+uv run python checks/retrieval_eval/retrieval_eval.py --mode relevant --set min_lift=0.05 --verbose
+```
+
+- Takes a few seconds. Reports irrelevant statements per personal question, recall at 5, MRR, and the statements returned on the other queries. Rows go to `data/checks/retrieval_eval/LABEL/rows.json`.
+
+| Date | Mode | Irrelevant per personal | Recall at 5 | MRR | Greetings / small talk / general |
+|---|---|---|---|---|---|
+| 2026-12-15 | full | 1.93 | 0.91 | 0.94 | 61 / 25 / 4 statements |
+| 2026-12-15 | relevant | 0.67 | 0.78 | 0.82 | 0 / 0 / 1 |
+
+With the 5 tagged statements added (same day): `full` 2.2 / 0.91 / 0.94, 61 / 28 / 4, sensitive direct 5 of 5 found, indirect 5 of 5 leaked. `relevant` with the gate 0.70 / 0.78 / 0.82, 0 / 0 / 1, direct 5 of 5, indirect 1 of 5 leaked (0.73 and 5 of 5 leaked with `--set gate_sensitive=false`). Follow-ups in `relevant` mode: 3 of 4 found alone, 4 of 4 with the first message.
 
 ## voice_e2e
 

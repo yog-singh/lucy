@@ -27,6 +27,7 @@ from lucy.memory.maintenance import (
 )
 from lucy.memory.reflection import REFLECT_JOB
 from lucy.memory.retrieval import Retriever
+from lucy.memory.sensitivity import SENSITIVITY_JOB
 from lucy.memory.sqlite_store import SQLiteMemoryStore
 from tests.fakes import Pause, Raise
 from tests.learning_support import (
@@ -84,6 +85,7 @@ async def test_learns_in_the_background_and_recalls_in_another_session(tmp_path:
             MERGE_JOB,
             REFLECT_JOB,
             REEMBED_JOB,
+            SENSITIVITY_JOB,
         }
         first = await run_turn(app, "I have a dog called Rex.", session_id="a")
         assert text_of(first) == "What a good name."

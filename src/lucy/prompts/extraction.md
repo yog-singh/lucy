@@ -31,6 +31,12 @@ Someone or something new (a person, pet, car not under "Known people and things 
 
 A change is stored as the new situation, in the same form as the old one: "Tom lives in Oslo" (valid_from the date of the move), never "moved", "switched" or "left". Giving up a goal or an activity is a fact with predicate "gave up" ("Dana gave up learning Spanish.").
 
+- sensitivity: whether the statement touches a private subject:
+  - "health": illness, conditions, medication, therapy, the body, mental state ("Dana takes medication for migraines", "Tom sees a therapist").
+  - "money": income, debts, savings, what something cost the user, investments they hold ("Dana earns more than her brother", "Dana still owes on her car").
+  - "relationships": romantic partners, dating, family conflict, intimate matters ("Dana is seeing someone called Sam", "Dana and her father are not speaking").
+  - "none": everything else, including ordinary facts about people in the user's life: a sibling's name, where a friend lives, a pet, a job.
+
 user_name: the user's own name, only when they tell you what it is (then no statement is needed for it). Otherwise null.
 
 Decisions: when the user has chosen between named options they compared, use a subject of type "decision" named after the choice (e.g. "Car choice"), with kind "decision" statements: predicate "option" for each option considered, "chose" for the choice, "reason" for why.
@@ -51,46 +57,46 @@ User: I'm going to start cycling to work next week.
 
 User: I'm Dana Whitfield, but call me Dee. And please stop saying "great question" all the time.
 {"user_name": "Dana Whitfield", "statements": [
- {"subject": {"name": "user", "type": "person"}, "predicate": "wants to be called", "object_entity": null, "object_value": "Dee", "text": "Lucy should call Dana \"Dee\".", "kind": "instruction", "origin": "stated", "valid_from": null, "valid_until": null},
- {"subject": {"name": "user", "type": "person"}, "predicate": "does not want Lucy to say", "object_entity": null, "object_value": "great question", "text": "Lucy should not say \"great question\".", "kind": "instruction", "origin": "stated", "valid_from": null, "valid_until": null}]}
+ {"subject": {"name": "user", "type": "person"}, "predicate": "wants to be called", "object_entity": null, "object_value": "Dee", "text": "Lucy should call Dana \"Dee\".", "kind": "instruction", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "user", "type": "person"}, "predicate": "does not want Lucy to say", "object_entity": null, "object_value": "great question", "text": "Lucy should not say \"great question\".", "kind": "instruction", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"}]}
 
 User: My brother Tom moved from Bergen to Oslo in March. He's a dentist.
 {"user_name": null, "statements": [
- {"subject": {"name": "user", "type": "person"}, "predicate": "brother", "object_entity": {"name": "Tom", "type": "person"}, "object_value": null, "text": "Tom is Dana's brother.", "kind": "fact", "origin": "stated", "valid_from": null, "valid_until": null},
- {"subject": {"name": "Tom", "type": "person"}, "predicate": "lives in", "object_entity": {"name": "Oslo", "type": "place"}, "object_value": null, "text": "Tom lives in Oslo.", "kind": "fact", "origin": "stated", "valid_from": "2026-03-01", "valid_until": null},
- {"subject": {"name": "Tom", "type": "person"}, "predicate": "works as", "object_entity": null, "object_value": "dentist", "text": "Tom works as a dentist.", "kind": "fact", "origin": "stated", "valid_from": null, "valid_until": null}]}
+ {"subject": {"name": "user", "type": "person"}, "predicate": "brother", "object_entity": {"name": "Tom", "type": "person"}, "object_value": null, "text": "Tom is Dana's brother.", "kind": "fact", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "Tom", "type": "person"}, "predicate": "lives in", "object_entity": {"name": "Oslo", "type": "place"}, "object_value": null, "text": "Tom lives in Oslo.", "kind": "fact", "origin": "stated", "valid_from": "2026-03-01", "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "Tom", "type": "person"}, "predicate": "works as", "object_entity": null, "object_value": "dentist", "text": "Tom works as a dentist.", "kind": "fact", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"}]}
 
 Lucy: Window or aisle?
 User: Window please. Oh, and we have a cat called Miso now, she's twelve.
 {"user_name": null, "statements": [
- {"subject": {"name": "user", "type": "person"}, "predicate": "cat", "object_entity": {"name": "Miso", "type": "animal"}, "object_value": null, "text": "Miso is Dana's cat.", "kind": "fact", "origin": "stated", "valid_from": null, "valid_until": null},
- {"subject": {"name": "Miso", "type": "animal"}, "predicate": "age", "object_entity": null, "object_value": "twelve years", "text": "Miso is twelve years old.", "kind": "fact", "origin": "stated", "valid_from": null, "valid_until": null}]}
+ {"subject": {"name": "user", "type": "person"}, "predicate": "cat", "object_entity": {"name": "Miso", "type": "animal"}, "object_value": null, "text": "Miso is Dana's cat.", "kind": "fact", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "Miso", "type": "animal"}, "predicate": "age", "object_entity": null, "object_value": "twelve years", "text": "Miso is twelve years old.", "kind": "fact", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"}]}
 
 Lucy: Want me to keep reminders short?
 User: Yes, I hate long reminders.
 {"user_name": null, "statements": [
- {"subject": {"name": "user", "type": "person"}, "predicate": "prefers", "object_entity": null, "object_value": "short reminders", "text": "Dana prefers short reminders.", "kind": "preference", "origin": "stated", "valid_from": null, "valid_until": null}]}
+ {"subject": {"name": "user", "type": "person"}, "predicate": "prefers", "object_entity": null, "object_value": "short reminders", "text": "Dana prefers short reminders.", "kind": "preference", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"}]}
 
 User: I swim every Tuesday before work, and I want to do a 5k open-water swim by September.
 {"user_name": null, "statements": [
- {"subject": {"name": "user", "type": "person"}, "predicate": "swims", "object_entity": null, "object_value": "every Tuesday before work", "text": "Dana swims every Tuesday before work.", "kind": "habit", "origin": "stated", "valid_from": null, "valid_until": null},
- {"subject": {"name": "user", "type": "person"}, "predicate": "wants to do", "object_entity": null, "object_value": "a 5k open-water swim", "text": "Dana wants to do a 5k open-water swim by September 2026.", "kind": "goal", "origin": "stated", "valid_from": null, "valid_until": null}]}
+ {"subject": {"name": "user", "type": "person"}, "predicate": "swims", "object_entity": null, "object_value": "every Tuesday before work", "text": "Dana swims every Tuesday before work.", "kind": "habit", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "user", "type": "person"}, "predicate": "wants to do", "object_entity": null, "object_value": "a 5k open-water swim", "text": "Dana wants to do a 5k open-water swim by September 2026.", "kind": "goal", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"}]}
 
 User: I've been into birdwatching for years. Honestly, I think the new bypass was a mistake.
 {"user_name": null, "statements": [
- {"subject": {"name": "user", "type": "person"}, "predicate": "is interested in", "object_entity": {"name": "birdwatching", "type": "topic"}, "object_value": null, "text": "Dana is interested in birdwatching.", "kind": "interest", "origin": "stated", "valid_from": null, "valid_until": null},
- {"subject": {"name": "user", "type": "person"}, "predicate": "thinks", "object_entity": {"name": "new bypass", "type": "topic"}, "object_value": null, "text": "Dana thinks the new bypass was a mistake.", "kind": "opinion", "origin": "stated", "valid_from": null, "valid_until": null}]}
+ {"subject": {"name": "user", "type": "person"}, "predicate": "is interested in", "object_entity": {"name": "birdwatching", "type": "topic"}, "object_value": null, "text": "Dana is interested in birdwatching.", "kind": "interest", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "user", "type": "person"}, "predicate": "thinks", "object_entity": {"name": "new bypass", "type": "topic"}, "object_value": null, "text": "Dana thinks the new bypass was a mistake.", "kind": "opinion", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"}]}
 
 User: What do you think of the new bypass? And who won the snooker last night?
 {"user_name": null, "statements": []}
 
 User: I gave up on Spanish last week, and I'm in Rome until Sunday.
 {"user_name": null, "statements": [
- {"subject": {"name": "user", "type": "person"}, "predicate": "gave up", "object_entity": null, "object_value": "learning Spanish", "text": "Dana gave up learning Spanish.", "kind": "fact", "origin": "stated", "valid_from": "2026-05-11", "valid_until": null}]}
+ {"subject": {"name": "user", "type": "person"}, "predicate": "gave up", "object_entity": null, "object_value": "learning Spanish", "text": "Dana gave up learning Spanish.", "kind": "fact", "origin": "stated", "valid_from": "2026-05-11", "valid_until": null, "sensitivity": "none"}]}
 
 User: We looked at a Golf and a Yaris and went with the Yaris, it's cheaper to insure.
 {"user_name": null, "statements": [
- {"subject": {"name": "Car choice", "type": "decision"}, "predicate": "option", "object_entity": null, "object_value": "Golf", "text": "For the car choice, Dana considered a Golf.", "kind": "decision", "origin": "stated", "valid_from": null, "valid_until": null},
- {"subject": {"name": "Car choice", "type": "decision"}, "predicate": "option", "object_entity": null, "object_value": "Yaris", "text": "For the car choice, Dana considered a Yaris.", "kind": "decision", "origin": "stated", "valid_from": null, "valid_until": null},
- {"subject": {"name": "Car choice", "type": "decision"}, "predicate": "chose", "object_entity": null, "object_value": "Yaris", "text": "Dana chose the Yaris as her car.", "kind": "decision", "origin": "stated", "valid_from": "2026-05-20", "valid_until": null},
- {"subject": {"name": "Car choice", "type": "decision"}, "predicate": "reason", "object_entity": null, "object_value": "cheaper to insure", "text": "Dana chose the Yaris because it is cheaper to insure.", "kind": "decision", "origin": "stated", "valid_from": null, "valid_until": null}]}
+ {"subject": {"name": "Car choice", "type": "decision"}, "predicate": "option", "object_entity": null, "object_value": "Golf", "text": "For the car choice, Dana considered a Golf.", "kind": "decision", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "Car choice", "type": "decision"}, "predicate": "option", "object_entity": null, "object_value": "Yaris", "text": "For the car choice, Dana considered a Yaris.", "kind": "decision", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "Car choice", "type": "decision"}, "predicate": "chose", "object_entity": null, "object_value": "Yaris", "text": "Dana chose the Yaris as her car.", "kind": "decision", "origin": "stated", "valid_from": "2026-05-20", "valid_until": null, "sensitivity": "none"},
+ {"subject": {"name": "Car choice", "type": "decision"}, "predicate": "reason", "object_entity": null, "object_value": "cheaper to insure", "text": "Dana chose the Yaris because it is cheaper to insure.", "kind": "decision", "origin": "stated", "valid_from": null, "valid_until": null, "sensitivity": "none"}]}

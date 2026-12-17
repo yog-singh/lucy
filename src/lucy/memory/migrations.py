@@ -308,5 +308,13 @@ MIGRATIONS: Final[tuple[str, ...]] = (
     END;
     INSERT INTO statements_fts(statements_fts) VALUES ('rebuild');
     """,
+    # 9: the sensitivity tag (ADR 0030, section 5): none, health, money or
+    # relationships; NULL until classified. Existing rows stay NULL and are
+    # classified by the background job (`lucy.memory.sensitivity`).
+    """
+    ALTER TABLE statements ADD COLUMN sensitivity TEXT
+      CHECK (sensitivity IS NULL OR sensitivity IN ('none', 'health', 'money', 'relationships'));
+    CREATE INDEX statements_unclassified ON statements(id) WHERE sensitivity IS NULL;
+    """,
 )
 """Ordered SQL scripts; the schema version after applying `MIGRATIONS[:n]` is `n`."""

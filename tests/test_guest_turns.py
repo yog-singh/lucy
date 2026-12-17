@@ -38,7 +38,7 @@ from lucy.core.types import (
     ToolOutput,
 )
 from lucy.memory.extraction import Extractor
-from tests.fakes import FakeLLM, InMemoryMemoryStore
+from tests.fakes import FakeLLM, InMemoryMemoryStore, InMemoryTraceSink
 from tests.test_orchestrator import ConfirmingTool, RecordingTool
 
 T0 = datetime(2026, 11, 24, 18, 0, tzinfo=UTC)
@@ -79,9 +79,13 @@ class Memory(InMemoryMemoryStore):
     def __init__(self) -> None:
         super().__init__()
         self.retrievals: list[str] = []
+        self.earlier: list[str | None] = []
 
-    async def retrieve(self, query: str, budget: int) -> MemoryContext:
+    async def retrieve(
+        self, query: str, budget: int, *, earlier: str | None = None
+    ) -> MemoryContext:
         self.retrievals.append(query)
+        self.earlier.append(earlier)
         return MemoryContext(profile=PROFILE, instructions=[INSTRUCTION], statements=[MEMORY_LINE])
 
 
@@ -134,11 +138,13 @@ class Rig:
         self.tools = toolset()
         tools = list(self.tools.values())
         selector = ToolSelector(tools, GROUPS, core=["time"]) if dynamic else None
+        self.trace = InMemoryTraceSink()
         self.orchestrator = Orchestrator(
             bus=self.bus,
             gateway=LLMGateway({"chat": self.llm}),
             memory=self.memory,
             context=ContextBuilder("You are Lucy.", layout="stable_prefix", clock=None),
+            trace=self.trace,
             tools=tools,
             selector=selector,
             tool_groups=GROUPS,
@@ -207,6 +213,45 @@ async def test_a_guest_prompt_has_nothing_of_the_owner() -> None:
     assert note.content.startswith("You are talking with a guest, Asha, not Yogesh.")
     assert "look things up, tell the time and set a timer" in note.content
     assert rig.llm.calls[-1][0].content == "You are Lucy."  # the stable prefix: persona only
+
+
+async def test_a_follow_up_query_uses_the_owners_previous_words_never_a_guests() -> None:
+    """Retrieval is given the user's previous message of the conversation for a
+    follow-up (ADR 0030, section 5): the owner's own words only, never Lucy's reply
+    or a guest's message, and not across a conversation gap."""
+    rig = Rig([text("Nila lives in Leeds."), text("Hello."), text("In May."), text("Hm.")])
+    await rig.turns(
+        owner(0, "tell me about my sister"),
+        guest(1, "who is Nila?"),
+        owner(2, "and when is her birthday?"),
+        owner(30, "and what about it?"),
+    )
+    assert rig.memory.retrievals == [
+        "tell me about my sister",
+        "and when is her birthday?",
+        "and what about it?",
+    ]
+    # The guest's message came last before the owner's follow-up: it is not used,
+    # and neither is Lucy's reply. 28 minutes later is another conversation.
+    assert rig.memory.earlier == [None, None, None]
+
+
+async def test_a_follow_up_query_gets_the_owners_previous_message() -> None:
+    rig = Rig([text("Nila lives in Leeds."), text("In May.")])
+    await rig.turns(owner(0, "tell me about my sister"), owner(2, "and when is her birthday?"))
+    assert rig.memory.earlier == [None, "tell me about my sister"]
+
+
+async def test_the_trace_records_the_owners_sent_memory_and_none_for_a_guest() -> None:
+    """ADR 0030 section 5: what left the machine is reviewable; a guest's turn sends
+    no memory at all, so its trace records none."""
+    rig = Rig([text("One."), text("Two.")])
+    await rig.turns(owner(0, "anything new?"), guest(1, "hello"))
+    owners, guests = rig.trace.traces
+    assert owners.memory is not None and owners.memory.mode == "full"
+    assert [(s.id, s.text) for s in owners.memory.statements] == [(None, MEMORY_LINE)]
+    assert guests.memory is None
+    assert MEMORY_LINE not in rig.prompt(-1) and PROFILE not in rig.prompt(-1)
 
 
 async def test_an_owner_prompt_keeps_everything_including_guest_exchanges() -> None:

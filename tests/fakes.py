@@ -217,7 +217,9 @@ class InMemoryMemoryStore:
     async def append_episode(self, event: AnyEvent) -> None:
         self.episodes.append(event)
 
-    async def retrieve(self, query: str, budget: int) -> MemoryContext:
+    async def retrieve(
+        self, query: str, budget: int, *, earlier: str | None = None
+    ) -> MemoryContext:
         return MemoryContext()
 
     async def recent_episodes(self, session_id: str, limit: int) -> list[AnyEvent]:
