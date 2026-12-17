@@ -237,6 +237,11 @@ class ReminderService:
             wait = self.poll if due is None else min((due - now).total_seconds(), self.poll)
             await asyncio.sleep(max(wait, 0.01))
 
+    async def due_now(self) -> bool:
+        """Whether a reminder is due now (`fire` would have something to claim)."""
+        due = await self.store.next_due(self.lease)
+        return due is not None and due <= self._clock()
+
     async def fire(self, session_id: str) -> TimerFired | None:
         """Claim every due reminder for a proactive turn of `session_id`.
 

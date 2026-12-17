@@ -1,7 +1,7 @@
 # 0030: Learn from behaviour on the local model, and send the hosted chat model only what the conversation needs
 
 Date: 2026-12-14
-Status: Accepted (stages 1 and 2 of 6 built 2026-12-14, stage 3 on 2026-12-15, stage 4 on 2026-12-15 (the core, stricter retrieval, the trace, the sensitivity tag and its gate); the gold set is not labelled and the whole log has not been replayed)
+Status: Accepted; all six stages built (stages 1 and 2 on 2026-12-14, stage 3 on 2026-12-15, stage 4 on 2026-12-15 (the core, stricter retrieval, the trace, the sensitivity tag and its gate), stages 5 (suggestions) and 6 (questions and feedback) on 2026-12-17). Not measured: the gold set is not labelled, the whole log has not been replayed, and no suggestion or question has been said in a real session
 
 ## Context
 
@@ -112,16 +112,37 @@ As built (2026-12-15, second half of stage 4): statements have a `sensitivity` c
 - A standing instruction such as "stop talking about X" suppresses suggestions on that topic and the topics under it.
 - Once said, a suggestion is part of the conversation history, so the hosted model sees it with the user's next turn in that conversation. Unsaid suggestions never leave the machine.
 
+As built (2026-12-17):
+
+- Two triggers only: the start of a conversation, and a date (said from the day before a dated thing, at the start of a conversation). "The topic coming up" is left out: saying something in the middle of a conversation needs a design of its own (where in the turn, and how it mixes with the model's reply).
+- "The start of a conversation" is the moment right after the first user turn that follows `conversation_gap_minutes` of quiet has ended (within 2 minutes), with nothing said since. A wake with no request says nothing; the request that follows is that first turn.
+- Candidates are chosen in code (current focus, interests observed in 14 days, open goals, things dated in the next 3 days), only from statements tagged `none`, one per topic, at most 4, none while 3 are pending, and none on a topic said within 7 days. The local model writes at most one offer each; code rejects names and numbers not in the candidate's statements.
+- Suppression is recognised mechanically: an instruction containing a stop phrase from a short list covers a topic through its object entity or the topic's name or alias in its text, and every topic `part_of` it. Other wordings are not recognised.
+- The budget counts delivered suggestions since local midnight in the store, checked in the same statement that claims one, so it holds across processes. Also not said to a guest, in a `--no-learn` session, or between 22:00 and 08:00 local by default; off unless `[suggestions] enabled = true`.
+- The turn that said a suggestion is recorded on it (`delivered_turn`), for the feedback of section 8.
+
 ### 7. Asking
 
 - Consolidation also keeps a queue of questions: an entity Lucy knows almost nothing about, or an inference below the "uncertain" line that a suggestion would rest on.
 - A question uses the same daily slot as a suggestion, and at most 2 of the slots in any 7 days are questions.
 - It is asked only when the session is idle, never between a tool call and its result or while a confirmation is open. The answer is a normal user turn, so it becomes a stated statement through extraction.
 
+As built (2026-12-17):
+
+- A question is a row of kind `question` in the suggestions queue, delivered by the same proactive turn under the same rules. The weekly limit (`questions_per_week`, 2) is checked in the same statement that claims, so it holds across processes. When questions are at their limit or paused, a pending suggestion still takes the day's slot. When both are pending, a dated suggestion goes first; otherwise the kind not said last, so questions do not starve.
+- What is asked is chosen in code: a gap (a person linked to the user, or a topic of a current focus or interest, with at most one current statement besides its links) or an uncertain inference (an inferred habit or preference under 0.6 with no stated statement of the same predicate and object). This widens "an inference that a suggestion would rest on" to any uncertain habit or preference: suggestions rest on focus, interests, goals and dated facts, never on a habit, so the narrower rule would never pick anything. Only statements tagged `none` are used, and an entity with any other statement is skipped. Not asked: suppressed topics, a topic within its cool-off, anything asked about in the last 30 days, one pending question per entity. The model (`prompts/questions.md`) only words it; code rejects a text that fails the suggestion checks, does not end with "?" or holds more than one.
+- The question is in the extraction context of the answering turn (the earlier conversation is shown), and a short factual answer is learned through extraction. A bare "yes, that's right" or "no, I stopped doing that" to an inference check stored nothing on `gemma4:12b-mlx`, so code settles it: a plain affirmation from a fixed list supersedes the inference with the same statement as stated, sourced from the answer; a plain denial from a fixed list ends it. Anything else, "not now" included, changes nothing.
+
 ### 8. Feedback
 
 - The reaction to a suggestion or question is recorded as an observation: answered, ignored, or interrupted.
 - Ignored and interrupted suggestions lower the rank of later suggestions on that topic and with that trigger. The exact weighting is settled when suggestions are built.
+
+As built (2026-12-17):
+
+- Four reactions, recorded in code with no model call: `interrupted` (a `PlaybackInterrupted` in the delivery turn), `answered` (a user turn in the same session within 2 minutes), `declined` (that turn is a plain refusal from a fixed list, such as "no thanks", "not now" or "stop"; a bare "no" after a question answers it), and `ignored` (no user turn within the window). Each is stored on the row (migration 11) and as a `reaction` observation on its topic, attached to the delivery turn. They are recorded after the extraction backlog drains and at the start of the daily suggestions job, once per row, so they survive restarts. Reactions never count towards a focus.
+- The effect is on topic and kind, not on trigger and rank (there are only two triggers and at most one item a day, so rank barely matters): a topic's cool-off (7 days) doubles for each ignored, declined or interrupted item on it in a row, up to 56 days, and returns to 7 after an answered one; three items of one kind in a row ignored, declined or interrupted pause that kind for 14 days. The cool-off applies to suggestions and questions alike. Both are derived from the stored reactions each time, and a rebuild keeps delivered rows (without their statements and topic), so a restart or rebuild gives the same pause. All the numbers are in `[suggestions]`.
+- A declined inference check closes nothing; only the plain yes or no of section 7 changes a statement.
 
 ### 9. Test sessions, the existing graph and measurement
 

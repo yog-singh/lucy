@@ -99,6 +99,13 @@ from lucy.core.presence import Presence, PresencePolicy
 from lucy.core.registry import Registry, RegistryError
 from lucy.core.reminders import REMINDER_TIMER, ReminderService, TimerHandler
 from lucy.core.residency import Residency
+from lucy.core.suggestions import (
+    SUGGESTION_TIMER,
+    FeedbackPolicy,
+    ProactiveService,
+    QuietHours,
+    SuggestionService,
+)
 from lucy.core.toolsets import META_TOOL, ToolGroup, ToolSelector, keyword_words
 from lucy.core.trace import TurnTrace
 from lucy.core.types import MemoryContext, MemoryMode, Risk, ToolSpec, TTSCaps
@@ -112,6 +119,7 @@ from lucy.memory.extraction import (
     extraction_handler,
     request_extraction,
 )
+from lucy.memory.feedback import record_reactions
 from lucy.memory.graph_store import SQLiteGraphStore
 from lucy.memory.maintenance import (
     DECAY_JOB,
@@ -142,6 +150,13 @@ from lucy.memory.sensitivity import Floor, word_lists
 from lucy.memory.sqlite_jobs import SQLiteJobStore
 from lucy.memory.sqlite_reminders import SQLiteReminderStore
 from lucy.memory.sqlite_store import SQLiteMemoryStore
+from lucy.memory.sqlite_suggestions import SQLiteSuggestionStore
+from lucy.memory.suggesting import (
+    SUGGEST_JOB,
+    SuggestionPolicy,
+    suggestions_handler,
+    vetter,
+)
 from lucy.prompts import load_prompt
 from lucy.tools import DEFAULT_CORE, GROUPS, build_tools
 from lucy.tools.face_enrolment import VISION_TOOLS
@@ -493,6 +508,9 @@ class LucyApp:
         self._reminder_store: SQLiteReminderStore | None = None
         self._vision: VisionService | None = None
         self._reminders: ReminderService | None = None
+        self._suggestion_store: SQLiteSuggestionStore | None = None
+        self._suggestions: SuggestionService | None = None
+        self._proactive: ProactiveService | None = None
         self._tools: list[Tool] = []
         self._provider_builder = provider_builder or build_tool_providers
         self._providers: list[ToolProvider] = []
@@ -606,6 +624,23 @@ class LucyApp:
         A client that can tell when it is idle runs `wait_due` / `fire` and publishes
         the `TimerFired`; None when no reminder tool is enabled."""
         return self._reminders
+
+    @property
+    def suggestions(self) -> SuggestionService | None:
+        """Delivers suggestions (ADR 0030 section 6), when `[suggestions]` is enabled,
+        learning is active and the session learns (not `--no-learn`)."""
+        return self._suggestions
+
+    @property
+    def suggestion_store(self) -> SQLiteSuggestionStore | None:
+        """The suggestion queue, when `[suggestions]` is enabled and learning is active."""
+        return self._suggestion_store
+
+    @property
+    def proactive(self) -> ProactiveService | None:
+        """Reminders and suggestions for a client to deliver (`wait_due` / `fire`):
+        a due reminder always first and alone. None when neither is on."""
+        return self._proactive
 
     @property
     def vision(self) -> VisionService | None:
@@ -744,6 +779,9 @@ class LucyApp:
                     self._reminder_store, memory, local_announcement, clock=clock
                 )
                 timer_handlers[REMINDER_TIMER] = self._reminders.handle
+            self._start_suggestions(memory, timer_handlers)
+            if self._reminders is not None or self._suggestions is not None:
+                self._proactive = ProactiveService(self._reminders, self._suggestions)
             self._tools = list(self._tool_builder(self.settings))
             self._own_tools = list(self._tools)  # closed by the app; the rest by providers
             self._providers = list(self._provider_builder(self.settings))
@@ -815,6 +853,28 @@ class LucyApp:
             ", ".join(tool.name for tool in self._tools) or "none",
             self._residency_summary(),
         )
+
+    def _start_suggestions(
+        self, memory: MemoryStore, timer_handlers: dict[str, TimerHandler]
+    ) -> None:
+        """The suggestion delivery (ADR 0030 section 6): only with `[suggestions]` on,
+        learning active, a learning session and a daily budget above zero."""
+        config = self.settings.suggestions
+        store, graph = self._suggestion_store, self._graph
+        if store is None or graph is None or not self.learn or config.per_day < 1:
+            return
+        clock = self._clock
+        self._suggestions = SuggestionService(
+            store,
+            memory,
+            conversation_gap=timedelta(minutes=self.settings.learning.conversation_gap_minutes),
+            clock=clock,
+            quiet=QuietHours(*config.quiet),
+            per_day=config.per_day,
+            feedback=self._feedback(),
+            vet=vetter(graph, store, clock),
+        )
+        timer_handlers[SUGGESTION_TIMER] = self._suggestions.handle
 
     def _start_residency(self, orchestrator: Orchestrator) -> None:
         """Run the residency policy if it is enabled and the chat adapter supports it."""
@@ -923,6 +983,8 @@ class LucyApp:
             await graph.stats()  # connects, loads sqlite-vec, migrates
             jobs = self._jobs = SQLiteJobStore(memory.path)
             await jobs.counts()
+            if self.settings.suggestions.enabled:
+                self._suggestion_store = SQLiteSuggestionStore(memory.path, clock=self._clock)
             retrieval = retrieval_options(
                 self.memory_mode,
                 self.settings.retrieval.model_dump(exclude_none=True, exclude={"relevant"}),
@@ -1014,7 +1076,30 @@ class LucyApp:
             REFLECT_JOB: reflection_handler(Reflector(graph, gateway, reconciler, clock=clock)),
             REEMBED_JOB: reembed_handler(graph, jobs),
             SENSITIVITY_JOB: sensitivity_handler(gateway, graph, jobs, words=self._floor()),
+            SUGGEST_JOB: suggestions_handler(
+                gateway,
+                graph,
+                self._suggestion_store,
+                policy=SuggestionPolicy(
+                    cooloff=timedelta(days=self.settings.suggestions.cooloff_days)
+                ),
+                clock=clock,
+                feedback=self._feedback(),
+            ),
         }
+
+    def _feedback(self) -> FeedbackPolicy:
+        """The feedback and question numbers from `[suggestions]` (ADR 0030 sections 7-8)."""
+        config = self.settings.suggestions
+        return FeedbackPolicy(
+            window=timedelta(minutes=config.reaction_window_minutes),
+            cooloff=timedelta(days=config.cooloff_days),
+            max_cooloff=timedelta(days=max(config.max_cooloff_days, config.cooloff_days)),
+            pause_after=config.pause_after,
+            pause=timedelta(days=config.pause_days),
+            question_repeat=timedelta(days=config.question_repeat_days),
+            questions_per_week=config.questions_per_week,
+        )
 
     def _floor(self) -> Floor:
         """The sensitivity keyword floor, with `[learning] sensitive_words` applied."""
@@ -1034,6 +1119,15 @@ class LucyApp:
                 return  # more extraction follows; the last one requests the rewrite
             await request_profile(jobs, delay=self._profile_delay)
             await request_sensitivity(jobs, graph)
+            if self._suggestion_store is not None:
+                # How the user took what Lucy said (ADR 0030 section 8): code only. A
+                # failure is logged and left for the daily pass, not the extraction's.
+                try:
+                    await record_reactions(
+                        graph, self._suggestion_store, now=self._clock(), policy=self._feedback()
+                    )
+                except Exception:
+                    logger.exception("recording reactions failed")
 
         return run
 
@@ -1167,6 +1261,10 @@ class LucyApp:
         jobs, self._jobs = self._jobs, None
         if jobs is not None:
             await _close_quietly(jobs, "close")
+        suggestions, self._suggestion_store = self._suggestion_store, None
+        self._suggestions = None
+        if suggestions is not None:
+            await _close_quietly(suggestions, "close")
         embedder, self._embedder = self._embedder, None
         if embedder is not None:
             await _close_quietly(embedder, "aclose")

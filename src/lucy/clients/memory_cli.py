@@ -36,7 +36,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from datetime import time as day_start
 from typing import Final, TextIO
 
@@ -45,6 +45,7 @@ from lucy.core.context import ContextBuilder
 from lucy.core.events import AssistantMessage, ToolFinished, TurnEnded, UserMessage
 from lucy.core.gateway import Preempted
 from lucy.core.jobs import Handler, Job, JobRunner, JobStatus, utc_now
+from lucy.core.suggestions import FeedbackPolicy, Suggestion, SuggestionStatus, paused_kinds
 from lucy.memory import fts
 from lucy.memory.extraction import request_extraction
 from lucy.memory.graph_store import GraphStoreError, SQLiteGraphStore
@@ -61,6 +62,7 @@ from lucy.memory.models import (
 from lucy.memory.retrieval import Retriever, render
 from lucy.memory.sqlite_jobs import SQLiteJobStore
 from lucy.memory.sqlite_store import SQLiteMemoryStore
+from lucy.memory.sqlite_suggestions import SQLiteSuggestionStore
 from lucy.prompts import load_prompt
 
 Confirm = Callable[[str], bool]
@@ -232,6 +234,25 @@ async def status(app: LucyApp, out: TextIO) -> int:
     merged = f" ({stats.entities_merged} merged away)" if stats.entities_merged else ""
     _write(out, f"Entities: {stats.entities}{merged}")
     _write(out, f"Observations: {stats.observations}")
+    async with SQLiteSuggestionStore(graph.path) as store:
+        counted = await store.counts()
+        delivered = await store.list(statuses=[SuggestionStatus.DELIVERED])
+    on = "on" if app.settings.suggestions.enabled else "off"
+    _write(
+        out,
+        f"Suggestions and questions ({on}): "
+        + ", ".join(f"{counted[s]} {s.value}" for s in SuggestionStatus),
+    )
+    feedback = app.settings.suggestions
+    policy = FeedbackPolicy(
+        pause_after=feedback.pause_after, pause=timedelta(days=feedback.pause_days)
+    )
+    for kind, until in paused_kinds(delivered, utc_now(), policy).items():
+        _write(
+            out,
+            f"  {kind.value}s paused until {_moment(until)}"
+            f" ({feedback.pause_after} in a row ignored, declined or interrupted)",
+        )
 
     counts = await jobs.counts()
     _write(out, "Jobs: " + ", ".join(f"{counts[s]} {s.value}" for s in JobStatus))
@@ -260,6 +281,64 @@ async def status(app: LucyApp, out: TextIO) -> int:
             f"Profile: last written {_when(profile.created_at)}"
             f" ({_plural(stats.profile_versions, 'version')})",
         )
+    return 0
+
+
+# --- suggestions -------------------------------------------------------------------
+
+
+def suggestion_line(suggestion: Suggestion) -> str:
+    """One suggestion or question: id, kind, status, trigger, expiry or delivery, the
+    reaction once recorded, and its text."""
+    trigger = suggestion.trigger.value
+    if suggestion.not_before is not None:
+        trigger += f" from {suggestion.not_before.isoformat()}"
+    if suggestion.delivered_at is not None:
+        when = f"said {_moment(suggestion.delivered_at)}"
+        if suggestion.reaction is not None:
+            when += f", {suggestion.reaction.value}"
+    else:
+        when = f"expires {_moment(suggestion.expires_at)}"
+    return (
+        f"#{suggestion.id} [{suggestion.kind.value}, {suggestion.status.value}, {trigger},"
+        f" {when}] {suggestion.text}"
+    )
+
+
+async def suggestions(
+    app: LucyApp, out: TextIO, *, drop: int | None = None, days: float = 14
+) -> int:
+    """List pending and recent suggestions with the statements they rest on, or drop
+    one by id (only a pending one can be dropped)."""
+    graph, _, _ = _require(app)
+    async with SQLiteSuggestionStore(graph.path) as store:
+        if drop is not None:
+            changed = await store.set_status([drop], SuggestionStatus.DROPPED)
+            if not changed:
+                _write(out, f"No pending suggestion #{drop}.")
+                return 1
+            _write(out, f"Dropped: {suggestion_line(changed[0])}")
+            return 0
+        pending = await store.list(statuses=[SuggestionStatus.PENDING])
+        since = utc_now() - timedelta(days=days)
+        recent = [
+            s for s in await store.list(since=since) if s.status is not SuggestionStatus.PENDING
+        ]
+    if not app.settings.suggestions.enabled:
+        _write(
+            out, "Suggestions are off ([suggestions] enabled = false): none are written or said."
+        )
+    if not pending and not recent:
+        _write(out, "No suggestions.")
+        return 0
+    for title, rows in (("Pending", pending), (f"Last {days:g} days", recent)):
+        if not rows:
+            continue
+        _write(out, f"{title}:")
+        for row in rows:
+            _write(out, f"  {suggestion_line(row)}")
+            for statement in await graph.get_statements(list(row.statement_ids)):
+                _write(out, f"      rests on {statement_line(statement)}")
     return 0
 
 

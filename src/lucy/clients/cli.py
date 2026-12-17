@@ -30,7 +30,7 @@ from lucy.app import JobBacklog, LucyApp
 from lucy.clients import mcp_cli, memory_cli, speakers_cli, vision_cli, voice_cli, wakeword_cli
 from lucy.core.config import ConfigError, Settings, WakeSettings, load_settings
 from lucy.core.events import Interrupt, TextDelta, ToolStarted, TurnEnded, UserMessage
-from lucy.core.reminders import ReminderService
+from lucy.core.suggestions import ProactiveService
 from lucy.core.types import ToolCall
 
 DEFAULT_CONFIG: Final = Path("lucy.toml")
@@ -65,7 +65,8 @@ class ChatLoop:
     With `reader_prompts`, `read_line` draws the prompt itself (`TerminalReader`)
     and the loop writes neither the prompt nor the line end after it.
 
-    Reminders (ADR 0020): when the app has a `ReminderService`, a background task
+    Reminders (ADR 0020) and suggestions (ADR 0030): when the app has a
+    `ProactiveService` (`LucyApp.proactive`), a background task
     started after the banner delivers due reminders (also ones missed while Lucy
     was off) as proactive turns and prints them as "lucy> ...": above the prompt
     with `print_above` (keeping the half-typed line), else on a line of its own
@@ -134,7 +135,7 @@ class ChatLoop:
             pending = 0
         if pending:
             self._print_err(f"{_jobs(pending)} pending; they run in the background while you chat.")
-        service = self._app.reminders
+        service = self._app.proactive  # reminders, and suggestions when on
         proactive = (
             asyncio.create_task(self._deliver_reminders(service), name="lucy-chat-reminders")
             if service is not None
@@ -159,7 +160,7 @@ class ChatLoop:
                 proactive.cancel()
                 await asyncio.gather(proactive, return_exceptions=True)
 
-    async def _deliver_reminders(self, service: ReminderService) -> None:
+    async def _deliver_reminders(self, service: ProactiveService) -> None:
         """Deliver due reminders as proactive turns until cancelled or the app stops."""
         while True:
             try:
@@ -181,7 +182,7 @@ class ChatLoop:
                 logger.exception("could not deliver a reminder")
                 await asyncio.sleep(service.poll)
 
-    async def _proactive_turn(self, service: ReminderService) -> str:
+    async def _proactive_turn(self, service: ProactiveService) -> str:
         """Fire due reminders and return what the proactive turn said ("" if nothing)."""
         bus = self._app.bus
         async with bus.subscribe(TextDelta, TurnEnded) as events:
@@ -649,6 +650,17 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also run all maintenance (profile, summaries, ...) now, after the queue drains",
     )
+    suggestions = actions.add_parser(
+        "suggestions",
+        parents=[common],
+        help="pending and recent suggestions Lucy may bring up; --drop one by id",
+    )
+    suggestions.add_argument(
+        "--drop", type=int, metavar="ID", help="drop a pending suggestion so it is never said"
+    )
+    suggestions.add_argument(
+        "--days", type=float, default=14, help="how far back to list (default: 14)"
+    )
     rebuild = actions.add_parser(
         "rebuild", parents=[common], help="clear the graph and re-extract the whole episode log"
     )
@@ -769,6 +781,8 @@ async def run_memory_command(app: LucyApp, args: argparse.Namespace, out: TextIO
                 )
             case "work":
                 return await memory_cli.work(app, out, maintenance=args.maintenance)
+            case "suggestions":
+                return await memory_cli.suggestions(app, out, drop=args.drop, days=args.days)
             case "rebuild":
                 return await memory_cli.rebuild(app, out, confirm=confirm)
     except memory_cli.NotConfigured as exc:

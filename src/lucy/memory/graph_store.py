@@ -2189,6 +2189,8 @@ class SQLiteGraphStore:
            `recorded_at` are deleted; the profile should be regenerated.
         7. Vectors and full-text rows of everything deleted are removed.
         8. Every observation with a source among the deleted episodes is deleted.
+        9. Every suggestion resting on a deleted statement is deleted (by the
+           `suggestions_forget` trigger, migration 10).
 
         Unknown ids are ignored. With `dry_run`, nothing is changed and the
         result says what would be deleted (for a confirmation prompt).
@@ -2375,8 +2377,9 @@ class SQLiteGraphStore:
         entities except the user entity (which keeps its id and is reset to its
         initial state: type "person", name "User", no aliases or summary), all
         observations and their sources, all profile versions, the derived
-        metadata (`memory_meta` keys starting with `DERIVED_META_PREFIX`) and the
-        whole vector index; rebuilds the full-text indexes; and sets
+        metadata (`memory_meta` keys starting with `DERIVED_META_PREFIX`), every
+        suggestion not yet delivered (delivered ones are kept without their
+        statements and topic) and the whole vector index; rebuilds the full-text indexes; and sets
         `extracted_at` to NULL on every episode. Episodes, traces and jobs are
         untouched.
         """
@@ -2386,6 +2389,14 @@ class SQLiteGraphStore:
             await conn.execute("DELETE FROM observation_sources")
             async with conn.execute("DELETE FROM observations") as c:
                 observations = c.rowcount
+            # Suggestions rest on statements (the trigger would delete most of them).
+            # Delivered ones are kept, detached from their statements and topic: they
+            # are what was said (also in the episode log), and the daily budget, the
+            # weekly question limit and a paused kind (ADR 0030 section 8) are
+            # derived from them, so a rebuild changes none of those.
+            await conn.execute("DELETE FROM suggestions WHERE status <> 'delivered'")
+            await conn.execute("DELETE FROM suggestion_statements")
+            await conn.execute("UPDATE suggestions SET topic_id = NULL")
             await conn.execute("DELETE FROM statement_sources")
             await conn.execute("DELETE FROM statements")
             async with conn.execute("DELETE FROM entities WHERE id <> ?", (USER_ENTITY_ID,)) as c:

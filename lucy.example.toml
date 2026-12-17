@@ -475,6 +475,41 @@ permission_timeout = 60
 # carry_minutes = 5
 # guest_tools   = ["wikipedia", "web_search", "fetch_page", "time", "weather", "set_timer", "look"]
 
+# [suggestions]
+# Optional, off by default (ADR 0030 section 6). Lucy brings something up herself,
+# at most once a local calendar day across every Lucy process on the database.
+# The daily maintenance pass picks candidates in code (current focus, recent
+# interests, open goals, dated things in the next few days; never a sensitive or
+# unclassified statement, never a topic a standing instruction such as "stop
+# talking about X" covers) and the `summary` role (local) writes at most one
+# short offer for each; code rejects a text with a name or number that is not in
+# its statements. One is said only right after the first turn of a conversation
+# (after `[learning] conversation_gap_minutes` of quiet), never to a guest, never
+# in a `--no-learn` session, never during quiet hours, never in the same turn as
+# a reminder. `lucy memory suggestions` lists them and drops one by id. Needs
+# learning to be active.
+# enabled      = true
+# per_day      = 1        # at most 1 for now; 0 writes suggestions but never says one
+# quiet_start  = "22:00"  # local time; nothing is suggested from here ...
+# quiet_end    = "08:00"  # ... until here (equal values: no quiet hours)
+# cooloff_days = 7        # no new suggestion or question on a topic said this recently
+#
+# Questions (ADR 0030 section 7) share the queue and the daily slot. Chosen in
+# code: a person linked to you or a topic of a current focus or interest that
+# Lucy knows almost nothing else about, or an inferred habit or preference she is
+# unsure of (asked as "I have the impression you ... Is that right?"). Never about
+# a sensitive or unclassified statement or a suppressed topic.
+# questions_per_week   = 2   # at most this many asked in any 7 days; 0: no questions
+# question_repeat_days = 30  # never ask about the same thing again this soon
+#
+# Feedback (ADR 0030 section 8), recorded in code: a reply within the window is
+# "answered" (or "declined" for a plain "no thanks", "not now", "stop"), none is
+# "ignored", a cut-short playback "interrupted".
+# reaction_window_minutes = 2
+# max_cooloff_days        = 56  # the cool-off doubles after each miss on a topic, up to this
+# pause_after             = 3   # this many misses in a row of one kind pause that kind ...
+# pause_days              = 14  # ... for this long (pause_after = 0: never)
+
 # [mcp]
 # Optional. MCP servers whose tools Lucy may use (docs/adr/0022-mcp-client.md).
 # Nothing is enabled by default (the example below is commented out). After

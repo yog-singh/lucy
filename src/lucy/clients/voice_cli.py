@@ -437,8 +437,8 @@ async def _converse(
     err.flush()
 
     reminders = (
-        asyncio.create_task(deliver_reminders(session, app.reminders), name="lucy-voice-reminders")
-        if app.reminders is not None
+        asyncio.create_task(deliver_reminders(session, app.proactive), name="lucy-voice-reminders")
+        if app.proactive is not None
         else None
     )  # also speaks reminders that came due while Lucy was off, once the session runs
     try:
@@ -634,9 +634,9 @@ async def run_listen(
             glancer=build_glancer(settings, app.vision, ui.notice),
             presence=app.turn_with if settings.people.enabled else None,
         )
-        if app.reminders is not None:
+        if app.proactive is not None:
             reminders = asyncio.create_task(
-                deliver_reminders(session, app.reminders, cue=listener.cue),
+                deliver_reminders(session, app.proactive, cue=listener.cue),
                 name="lucy-listen-reminders",
             )
         return session
